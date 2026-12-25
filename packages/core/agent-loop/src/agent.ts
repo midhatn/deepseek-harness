@@ -448,7 +448,21 @@ export class ReactLoopAgent implements Agent {
         this.session.append('system/message', { turn, step, message }, intent)
       }
       if (firstAttempt) {
-        for (const message of decision.messages) {
+        // Stabilize Turn-1 Step-1 prefix order so shared static instructions, skill catalogs, and
+        // runtime context precede user-unique prompts and volatile time-context across parallel agents.
+        const orderedMessages = turn === 1 && step === 1
+          ? [...decision.messages].sort((a, b) => {
+            const rank = (kind: string | undefined): number => {
+              if (kind === 'agent-instructions') return 0
+              if (kind === 'skill-catalog') return 1
+              if (kind === 'runtime-context') return 2
+              if (kind === 'time-context') return 4
+              return 3
+            }
+            return rank(a.source.kind) - rank(b.source.kind)
+          })
+          : decision.messages
+        for (const message of orderedMessages) {
           if (message.source.kind === 'runtime-context') {
             if (context !== undefined && !contextAdmitted) {
               this.session.append('user/message', context, { surfaceOp: 'append' })

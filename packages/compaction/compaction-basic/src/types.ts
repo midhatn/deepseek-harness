@@ -69,6 +69,12 @@ export interface CompactionPolicyConfig {
   maxPressureFailures?: number
   /** Maximum retries after canonical context overflow; `0` disables recovery. Defaults to `1`. */
   maxOverflowRetries?: number
+  /**
+   * Run retroactive tool-result pruning before pressure summarization. Set `false` for large local
+   * 500K-1M context engines to preserve the warm KV cache prefix instead of mutating early history.
+   * Defaults to `true`.
+   */
+  pruneBeforeCompact?: boolean
 }
 
 /** Character budgets for one tool argument string or result, counted in Unicode code points. */
@@ -119,6 +125,7 @@ interface ResolvedPolicyFields {
   readonly summaryToolResultLimits: ToolResultLimits
   readonly maxPressureFailures: number
   readonly maxOverflowRetries: number
+  readonly pruneBeforeCompact: boolean
 }
 
 /** Validated immutable config whose target-specific defaults remain unresolved. */

@@ -125,6 +125,7 @@ const policySchemas = {
   }),
   maxPressureFailures: z.number().step(1).min(1),
   maxOverflowRetries: z.number().step(1).min(0),
+  pruneBeforeCompact: z.boolean(),
 }
 
 const modelPolicy: z<ModelCompactPolicyConfig> = z.object({
@@ -446,7 +447,7 @@ export class BasicCompactionEngine extends CompactionEngine {
 
     // Once pressure qualifies, land the model-free pass before choosing a
     // summary range, then remeasure through the singleton replay fold.
-    if (prune !== undefined) {
+    if (prune !== undefined && policy.pruneBeforeCompact) {
       prune.pruneSession(agent.session)
       measurement = meter.measure(agent.session, header)
     }

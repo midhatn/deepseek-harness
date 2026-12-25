@@ -364,6 +364,7 @@ describe('compact configuration and defaults', () => {
       summaryToolResultLimits: { thresholdChars: 2048, headChars: 1536, tailChars: 448 },
       maxPressureFailures: 3,
       maxOverflowRetries: 1,
+      pruneBeforeCompact: true,
       modelPolicies: [],
       auto: true,
     })

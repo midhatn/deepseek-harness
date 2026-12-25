@@ -86,18 +86,15 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.tools.register(sendMessage)
   ctx.systemPrompt.context({
     name: 'subagent:identity',
-    order: ctx.systemPrompt.getContextOrder('SUBAGENT_DELEGATION'),
+    // Place agent-specific identity at the tail of runtime context so parallel subagents share
+    // the maximum possible KV cache prefix across system prompt, tools, and collaboration guidance.
+    order: 999_999,
     required: true,
     interpolate: false,
     text: ({ agent }) => {
       if (agent === undefined) return ''
       try {
         const names = ctx.subagents.namesOf(agent)
-        let identity = names.parent === undefined
-          ? `You are the root agent. Your name is ${JSON.stringify(names.self)}.`
-          : `You are a subagent delegated by agent ${JSON.stringify(names.parent)}.\n`
-            + `Your name is ${JSON.stringify(names.self)}.\n`
-            + `The root agent of your collaboration tree is ${JSON.stringify(ROOT_AGENT_NAME)}.`
         const guidance = ['To message other agents, use send_message({ agent: "<agent-name>", message: "..." }).']
         // Team mode coordinates results through shared tasks, so only plain delegation asks for a report.
         if (names.parent !== undefined && ctx.get('agentTeams')?.isEnabled(agent) !== true) {
@@ -105,8 +102,12 @@ export function apply(ctx: Context, config: Config = {}): void {
             + 'Message any agent as soon as a finding changes what it should do next; sending a message does not end your turn.')
         }
         guidance.push('Use list_agents({}) to find your collaborator agents and their names.')
-        identity += '\n\n' + guidance.join('\n')
-        return identity
+        const identity = names.parent === undefined
+          ? `You are the root agent.\nYour name is ${JSON.stringify(names.self)}.`
+          : `You are a subagent delegated by agent ${JSON.stringify(names.parent)}.\n`
+            + `The root agent of your collaboration tree is ${JSON.stringify(ROOT_AGENT_NAME)}.\n`
+            + `Your name is ${JSON.stringify(names.self)}.`
+        return `${guidance.join('\n')}\n\n${identity}`
       } catch (error: unknown) {
         const rootUnavailable = typeof error === 'object' && error !== null
           && 'name' in error && error.name === 'SubagentError'

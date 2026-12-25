@@ -60,6 +60,7 @@ const POLICY_CONFIG_KEYS = [
   'summaryToolResultLimits',
   'maxPressureFailures',
   'maxOverflowRetries',
+  'pruneBeforeCompact',
 ] as const
 
 /** Complete public top-level configuration key set. */
@@ -156,6 +157,7 @@ export function resolveConfig(config: BasicCompactionConfig = {}): ResolvedConfi
     summaryToolResultLimits,
     maxPressureFailures: config.maxPressureFailures ?? 3,
     maxOverflowRetries: config.maxOverflowRetries ?? 1,
+    pruneBeforeCompact: config.pruneBeforeCompact ?? true,
     modelPolicies,
     auto: config.auto ?? true,
   })
@@ -195,6 +197,7 @@ export function resolveTargetPolicy(
     summaryToolResultLimits: mergeToolResultLimits(config.summaryToolResultLimits, override?.summaryToolResultLimits),
     maxPressureFailures: override?.maxPressureFailures ?? config.maxPressureFailures,
     maxOverflowRetries: override?.maxOverflowRetries ?? config.maxOverflowRetries,
+    pruneBeforeCompact: override?.pruneBeforeCompact ?? config.pruneBeforeCompact,
   })
 }
 
@@ -422,6 +425,9 @@ function validatePolicy(
   if (maxPressureFailures !== undefined) assertPositiveInteger(`${name}.maxPressureFailures`, maxPressureFailures)
   if (maxOverflowRetries !== undefined) {
     assertNonNegativeInteger(`${name}.maxOverflowRetries`, maxOverflowRetries)
+  }
+  if (config.pruneBeforeCompact !== undefined) {
+    assertBoolean(`${name}.pruneBeforeCompact`, config.pruneBeforeCompact)
   }
 
   validateSummarizationPair(config, name)

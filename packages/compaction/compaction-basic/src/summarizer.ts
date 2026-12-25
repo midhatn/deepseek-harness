@@ -212,12 +212,21 @@ export async function summarizeWithLlm(
       content: [{ type: 'text', text: COMPACTION_INSTRUCTION }],
     }),
   ]
+  // Preserve active reasoningEffort when summarizing on the same route so token-0 effort
+  // formatting stays byte-identical to the active session KV cache prefix (#7588).
+  const lastHeaderCfg = agent.session.requestHeader()?.config
+  const inheritedEffort = lastHeaderCfg !== undefined
+    && lastHeaderCfg.provider === target.provider
+    && lastHeaderCfg.model === target.model
+    ? lastHeaderCfg.reasoningEffort
+    : undefined
   const options: GenerateOptions = {
     provider: target.provider,
     model: target.model,
     messages,
     toolHistory: agent.session.toolHistory(),
     ...input.tools === undefined ? {} : { tools: [...input.tools] },
+    ...inheritedEffort === undefined ? {} : { reasoningEffort: inheritedEffort },
     maxTokens,
     sessionId: agent.session.id,
     purpose: 'compaction',
