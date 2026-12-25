@@ -48,6 +48,7 @@ function lastOf(kind: string): { kind: string; options: Record<string, unknown> 
 
 afterEach(() => {
   constructed.length = 0
+  vi.unstubAllEnvs()
 })
 
 describe('HTTP/2 is opt-out, not the default', () => {
@@ -142,6 +143,56 @@ describe('HTTP/2 is opt-out, not the default', () => {
       }
     } finally {
       await disposeOuter()
+    }
+  })
+
+  it('scopes DSH_HTTP_UNIX_SOCKET strictly to loopback http origins without hijacking remote or https traffic', async () => {
+    vi.stubEnv('DSH_HTTP_UNIX_SOCKET', '/tmp/local-llm.sock')
+    const dispatcher = await createRouteDispatcher(env({}))
+    try {
+      const agent = lastOf('Agent')
+      expect((agent?.options.connect as Record<string, unknown> | undefined)?.socketPath).toBeUndefined()
+      const factory = agent?.options.factory as (origin: string, options: Record<string, unknown>) => unknown
+
+      factory('http://127.0.0.1:8080', {})
+      expect(lastOf('Pool')?.options.connect).toEqual({ noDelay: true, socketPath: '/tmp/local-llm.sock' })
+
+      factory('http://localhost:8080', {})
+      expect(lastOf('Pool')?.options.connect).toEqual({ noDelay: true, socketPath: '/tmp/local-llm.sock' })
+
+      factory('http://[::1]:8080', {})
+      expect(lastOf('Pool')?.options.connect).toEqual({ noDelay: true, socketPath: '/tmp/local-llm.sock' })
+
+      factory('https://api.deepseek.com', {})
+      expect(lastOf('Pool')?.options.connect).toEqual({ noDelay: true })
+
+      factory('https://127.0.0.1:8443', {})
+      expect(lastOf('Pool')?.options.connect).toEqual({ noDelay: true })
+
+      factory('http://example.com', {})
+      expect(lastOf('Pool')?.options.connect).toEqual({ noDelay: true })
+    } finally {
+      await dispatcher.close()
+    }
+  })
+
+  it('honors DSH_HTTP_UNIX_ORIGIN allowlist when DSH_HTTP_UNIX_SOCKET is set', async () => {
+    vi.stubEnv('DSH_HTTP_UNIX_SOCKET', '/tmp/local-llm.sock')
+    vi.stubEnv('DSH_HTTP_UNIX_ORIGIN', 'http://127.0.0.1:8080')
+    const dispatcher = await createRouteDispatcher(env({ HTTPS_PROXY: 'http://127.0.0.1:9' }))
+    try {
+      const factory = lastOf('Agent')?.options.factory as (origin: string, options: Record<string, unknown>) => unknown
+
+      factory('http://127.0.0.1:8080', {})
+      expect(lastOf('Pool')?.options.connect).toEqual({ noDelay: true, socketPath: '/tmp/local-llm.sock' })
+
+      factory('http://127.0.0.1:9090', {})
+      expect(lastOf('Pool')?.options.connect).toEqual({ noDelay: true })
+
+      factory('https://api.deepseek.com', {})
+      expect((lastOf('ProxyAgent')?.options.connect as Record<string, unknown> | undefined)?.socketPath).toBeUndefined()
+    } finally {
+      await dispatcher.close()
     }
   })
 })

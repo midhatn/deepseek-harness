@@ -69,10 +69,12 @@ async function loadReadChunks(
   filePath: string,
   streamMinSize: number,
 ): Promise<{ target: FsTarget; info: FsInfo; chunks: AsyncIterable<string> | readonly string[] }> {
+  const workspace = files.resolveOptions.cwd
   if (files.fs.readRegular !== undefined) {
     const result = await files.fs.readRegular(filePath, { ...files.resolveOptions, streamMinSize })
     const info = requireRegularReadTarget(ctx, result.target, result.status === 'absent' ? undefined : result.info, exec)
     const chunks = result.status === 'file' ? [result.content] : await files.fs.streamText(result.target, exec.signal)
+    sharedReadCache.recordActive(result.target.displayPath, workspace)
     return { target: result.target, info, chunks }
   }
   // One stat: absence observation OR type check + size routing + present version.
@@ -80,13 +82,14 @@ async function loadReadChunks(
   const { target, info } = await resolveRegularReadTarget(ctx, files, exec, filePath)
   // Check stat-validated cross-agent LRU read cache before reading from disk.
   if (info.size !== undefined && info.size < streamMinSize) {
-    const cached = sharedReadCache.get(target, info)
+    const cached = sharedReadCache.get(target, info, workspace)
     if (cached !== undefined) return { target, info, chunks: [cached] }
     const content = await files.fs.readText(target, exec.signal)
-    sharedReadCache.set(target, info, content)
+    sharedReadCache.set(target, info, content, workspace)
     return { target, info, chunks: [content] }
   }
   const chunks = await files.fs.streamText(target, exec.signal)
+  sharedReadCache.recordActive(target.displayPath, workspace)
   return { target, info, chunks }
 }
 

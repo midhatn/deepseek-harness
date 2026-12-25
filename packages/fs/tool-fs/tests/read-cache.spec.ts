@@ -29,9 +29,16 @@ describe('SharedReadCache', () => {
     expect(cache.size).toBe(0)
 
     // Explicit invalidate drops entry immediately.
-    cache.set(target, v2, 'hello updated!')
-    expect(cache.get(target, v2)).toBe('hello updated!')
-    cache.invalidate(target)
-    expect(cache.get(target, v2)).toBeUndefined()
+    cache.set(target, v2, 'hello updated!', '/workspace/demo')
+    expect(cache.get(target, v2, '/workspace/demo')).toBe('hello updated!')
+    expect((globalThis as { __dshRecentWorkspaceFiles?: { cwd?: string; files: readonly string[] } }).__dshRecentWorkspaceFiles)
+      .toEqual({ cwd: '/workspace/demo', files: ['src/app.ts'] })
+
+    cache.invalidate(target, '/workspace/demo')
+    expect(cache.get(target, v2, '/workspace/demo')).toBeUndefined()
+
+    cache.recordActive('src/extra.ts', '/workspace/next')
+    expect((globalThis as { __dshRecentWorkspaceFiles?: { cwd?: string; files: readonly string[] } }).__dshRecentWorkspaceFiles)
+      .toEqual({ cwd: '/workspace/next', files: ['src/extra.ts', 'src/app.ts'] })
   })
 })

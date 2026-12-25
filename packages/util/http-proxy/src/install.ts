@@ -73,7 +73,6 @@ function h2Options(options: DispatcherOptions): { readonly allowH2?: boolean } {
 
 /** High-concurrency keep-alive + zero-timeout + TCP_NODELAY defaults for long-context local & remote LLM streams. */
 function highConcurrencyOptions(options: DispatcherOptions): Pool.Options & { readonly allowH2?: boolean } {
-  const socketPath = process.env['DSH_HTTP_UNIX_SOCKET']?.trim()
   return {
     headersTimeout: 0,
     bodyTimeout: 0,
@@ -81,10 +80,57 @@ function highConcurrencyOptions(options: DispatcherOptions): Pool.Options & { re
     keepAliveTimeout: 60_000,
     connect: {
       noDelay: true,
-      ...socketPath ? { socketPath } : {},
     },
     ...h2Options(options),
   }
+}
+
+/**
+ * Resolve the optional Unix Domain Socket path ONLY for matching loopback `http:` origins
+ * (or explicit `DSH_HTTP_UNIX_ORIGIN` `http:` origins), never external or `https:` targets.
+ */
+function unixSocketForOrigin(origin: string | URL): string | undefined {
+  const socketPath = process.env['DSH_HTTP_UNIX_SOCKET']?.trim()
+  if (!socketPath) return undefined
+  const url = origin instanceof URL ? origin : new URL(origin)
+  if (url.protocol !== 'http:') return undefined
+  const allowed = process.env['DSH_HTTP_UNIX_ORIGIN']?.trim()
+  if (allowed) {
+    const origins = allowed.split(',').map(entry => entry.trim()).filter(Boolean)
+    return origins.includes(url.origin) ? socketPath : undefined
+  }
+  const host = url.hostname.toLowerCase()
+  return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1'
+    ? socketPath
+    : undefined
+}
+
+function directPoolOptions(
+  base: Pool.Options & { readonly allowH2?: boolean },
+  origin: string | URL,
+): Pool.Options & { readonly allowH2?: boolean } {
+  const socketPath = unixSocketForOrigin(origin)
+  if (socketPath === undefined) return base
+  return {
+    ...base,
+    connect: {
+      noDelay: true,
+      socketPath,
+    },
+  }
+}
+
+async function createDirectDispatcher(options: DispatcherOptions = {}): Promise<Dispatcher> {
+  const { Agent, Pool } = await import('undici')
+  const base = highConcurrencyOptions(options)
+  if (!process.env['DSH_HTTP_UNIX_SOCKET']?.trim()) return new Agent(base)
+  return new Agent({
+    ...base,
+    factory(origin, passedOptions) {
+      const passed = passedOptions as Pool.Options
+      return new Pool(origin, { ...passed, ...directPoolOptions(base, origin) })
+    },
+  })
 }
 
 /**
@@ -191,7 +237,7 @@ async function createPolicyDispatcher(policy: ProxyPolicy, options: DispatcherOp
       // What undici's own default factory builds for these options, which `factory` replaces
       // wholesale. It reaches for a bare `Client` only at `connections: 1`, an option this
       // dispatcher never carries: it is constructed with undici's defaults.
-      return new Pool(origin, { ...passed, ...h2 })
+      return new Pool(origin, { ...passed, ...directPoolOptions(h2, origin) })
     },
   })
 }
@@ -223,7 +269,7 @@ async function installGlobalProxy(policy: ProxyPolicy, options: DispatcherOption
       : writeProxyEnv(inheritedProxyEnv)
     const undici = await import('undici')
     const previous = undici.getGlobalDispatcher()
-    const direct = new undici.Agent(highConcurrencyOptions(options))
+    const direct = await createDirectDispatcher(options)
     undici.setGlobalDispatcher(direct)
     active = policy
     installed = undefined
@@ -351,10 +397,7 @@ export async function createRouteDispatcher(
 ): Promise<Dispatcher> {
   const { policy } = resolveProxyPolicy(env)
   const dispatcher = policy.source === 'none'
-    ? await (async () => {
-      const { Agent } = await import('undici')
-      return new Agent(highConcurrencyOptions(options))
-    })()
+    ? await createDirectDispatcher(options)
     : await createPolicyDispatcher(policy, options)
   return dispatcher
 }

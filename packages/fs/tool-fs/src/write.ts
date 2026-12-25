@@ -129,7 +129,7 @@ export function applyWriteTool(ctx: Context, sandbox: FsSandboxController, withE
         // stable model-facing diagnostic; anything else passes through.
         throw remediateFsError(sandbox.mapError(error, policy), target.displayPath)
       }
-      sharedReadCache.invalidate(target)
+      sharedReadCache.invalidate(target, files.resolveOptions.cwd)
       return mutationResult(ctx, files.fs, target, outcome, exec)
     },
     // Pure display: a diff card. A call-time presenter has no access to prior

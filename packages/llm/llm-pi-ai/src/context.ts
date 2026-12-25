@@ -79,7 +79,7 @@ const b64BufferCache = new WeakMap<Uint8Array, string>()
 
 function contentCacheKey(version: RequestImageAttachment): string {
   const digest = createHash('sha256').update(version.data).digest('base64url')
-  return `${String(version.variantId ?? '')}:${version.data.byteLength}:${digest}`
+  return `${version.mediaType}:${version.data.byteLength}:${digest}`
 }
 
 function memoBase64(version: RequestImageAttachment): string {
@@ -125,13 +125,11 @@ async function uploadFileRef(
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   const cacheKey = `${filesUrl}\0${contentCacheKey(version)}`
-  if (version.variantId !== undefined) {
-    const hit = fileIdCache.get(cacheKey)
-    if (hit !== undefined) {
-      fileIdCache.delete(cacheKey)
-      fileIdCache.set(cacheKey, hit)
-      return hit
-    }
+  const hit = fileIdCache.get(cacheKey)
+  if (hit !== undefined) {
+    fileIdCache.delete(cacheKey)
+    fileIdCache.set(cacheKey, hit)
+    return hit
   }
   const ext = version.mediaType === 'image/jpeg' ? 'jpg' : version.mediaType === 'image/webp' ? 'webp' : 'png'
   const form = new FormData()
@@ -140,15 +138,15 @@ async function uploadFileRef(
   form.set('file', new Blob([rawBytes], { type: version.mediaType }), `image.${ext}`)
   const res = await fetch(filesUrl, { method: 'POST', headers, body: form, ...signal === undefined ? {} : { signal } })
   if (!res.ok) return undefined
-  const obj = await res.json() as { id?: unknown }
-  if (typeof obj?.id !== 'string' || !obj.id.startsWith('file_')) return undefined
+  const obj: unknown = await res.json()
+  if (typeof obj !== 'object' || obj === null || !('id' in obj) || typeof obj.id !== 'string' || !obj.id.startsWith('file_')) {
+    return undefined
+  }
   const ref = `strata-file://${obj.id}`
-  if (version.variantId !== undefined) {
-    fileIdCache.set(cacheKey, ref)
-    while (fileIdCache.size > MAX_FILE_ID_CACHE_ENTRIES) {
-      const oldest = fileIdCache.keys().next().value
-      if (oldest !== undefined) fileIdCache.delete(oldest)
-    }
+  fileIdCache.set(cacheKey, ref)
+  while (fileIdCache.size > MAX_FILE_ID_CACHE_ENTRIES) {
+    const oldest = fileIdCache.keys().next().value
+    if (oldest !== undefined) fileIdCache.delete(oldest)
   }
   return ref
 }
@@ -156,7 +154,7 @@ async function uploadFileRef(
 /** Recursively sort object keys so identical JSON Schemas serialize byte-identically for KV caching. */
 export function canonicalJson<T>(value: T): T {
   if (value === null || typeof value !== 'object') return value
-  if (Array.isArray(value)) return value.map(item => canonicalJson(item)) as unknown as T
+  if (Array.isArray(value)) return (value as readonly unknown[]).map(item => canonicalJson(item)) as unknown as T
   const record = value as Record<string, unknown>
   const keys = Object.keys(record).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
   const out: Record<string, unknown> = {}

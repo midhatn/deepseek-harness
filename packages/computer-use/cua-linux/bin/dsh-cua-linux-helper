@@ -887,11 +887,24 @@ class DesktopRegistry:
 # Fast in-process X11 MIT-SHM capture (libXext) & XTest input (libXtst)
 # ---------------------------------------------------------------------------
 
+_XERROR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+_X11_ERROR_FLAG = [0]
+
+
+@_XERROR_HANDLER_TYPE
+def _x11_silent_error_handler(_dpy: Any, _err: Any) -> int:
+    _X11_ERROR_FLAG[0] += 1
+    return 0
+
+
+_X11_SILENT_ERROR_HANDLER_PTR = ctypes.cast(_x11_silent_error_handler, ctypes.c_void_p)
+
+
 class _XShmSegmentInfo(ctypes.Structure):
     _fields_ = [
         ("shmseg", ctypes.c_ulong),
         ("shmid", ctypes.c_int),
-        ("shmaddr", ctypes.c_char_p),
+        ("shmaddr", ctypes.c_void_p),
         ("readOnly", ctypes.c_int),
     ]
 
@@ -943,6 +956,10 @@ class XShmCapturer:
             libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
             x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
             x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay.restype = ctypes.c_int
+            x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+            x11.XSetErrorHandler.restype = ctypes.c_void_p
             x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
             x11.XDefaultScreen.restype = ctypes.c_int
             x11.XRootWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -959,7 +976,7 @@ class XShmCapturer:
             xext.XShmQueryExtension.restype = ctypes.c_int
             xext.XShmCreateImage.argtypes = [
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_int,
-                ctypes.c_char_p, ctypes.POINTER(_XShmSegmentInfo), ctypes.c_uint, ctypes.c_uint,
+                ctypes.c_void_p, ctypes.POINTER(_XShmSegmentInfo), ctypes.c_uint, ctypes.c_uint,
             ]
             xext.XShmCreateImage.restype = ctypes.POINTER(_XImage)
             xext.XShmAttach.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XShmSegmentInfo)]
@@ -980,9 +997,13 @@ class XShmCapturer:
             libc.shmctl.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
             libc.shmctl.restype = ctypes.c_int
 
+            dpy = None
             dpy_name = (os.environ.get("DISPLAY") or ":0").encode("utf-8")
             dpy = x11.XOpenDisplay(dpy_name)
-            if not dpy or not xext.XShmQueryExtension(dpy):
+            if not dpy:
+                return
+            if not xext.XShmQueryExtension(dpy):
+                x11.XCloseDisplay(dpy)
                 return
             screen = x11.XDefaultScreen(dpy)
             self._x11 = x11
@@ -995,6 +1016,11 @@ class XShmCapturer:
             self._depth = int(x11.XDefaultDepth(dpy, screen))
             self.available = True
         except Exception:
+            if "dpy" in locals() and dpy and not self.available:
+                try:
+                    x11.XCloseDisplay(dpy)
+                except Exception:
+                    pass
             self.available = False
 
     def capture_region(self, x: int, y: int, width: int, height: int) -> Any | None:
@@ -1004,6 +1030,8 @@ class XShmCapturer:
         ximg = None
         shmaddr = None
         attached = False
+        handler_installed = False
+        prev_handler = None
         try:
             ximg = self._xext.XShmCreateImage(
                 self._dpy, self._visual, self._depth, self.ZPIXMAP, None, ctypes.byref(shminfo), width, height
@@ -1020,15 +1048,21 @@ class XShmCapturer:
                 shmaddr = None
                 return None
             shminfo.shmid = shmid
-            shminfo.shmaddr = ctypes.cast(shmaddr, ctypes.c_char_p)
+            shminfo.shmaddr = shmaddr
             shminfo.readOnly = 0
             ximg.contents.data = shmaddr
+            _X11_ERROR_FLAG[0] = 0
+            prev_handler = self._x11.XSetErrorHandler(_X11_SILENT_ERROR_HANDLER_PTR)
+            handler_installed = True
             if not self._xext.XShmAttach(self._dpy, ctypes.byref(shminfo)):
                 return None
             attached = True
             self._x11.XSync(self._dpy, 0)
+            if _X11_ERROR_FLAG[0]:
+                return None
             ok = self._xext.XShmGetImage(self._dpy, self._root, ximg, int(x), int(y), self.ALL_PLANES)
-            if not ok:
+            self._x11.XSync(self._dpy, 0)
+            if not ok or _X11_ERROR_FLAG[0]:
                 return None
             raw = ctypes.string_at(shmaddr, nbytes)
             img = _PILImage.frombuffer(
@@ -1041,6 +1075,12 @@ class XShmCapturer:
             if attached:
                 try:
                     self._xext.XShmDetach(self._dpy, ctypes.byref(shminfo))
+                    self._x11.XSync(self._dpy, 0)
+                except Exception:
+                    pass
+            if handler_installed:
+                try:
+                    self._x11.XSetErrorHandler(prev_handler)
                 except Exception:
                     pass
             if ximg:
@@ -1071,12 +1111,20 @@ class XTestDispatcher:
             xtst = ctypes.CDLL("libXtst.so.6")
             x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
             x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            x11.XCloseDisplay.restype = ctypes.c_int
             x11.XFlush.argtypes = [ctypes.c_void_p]
             x11.XFlush.restype = ctypes.c_int
             x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
             x11.XStringToKeysym.restype = ctypes.c_ulong
             x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
             x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+            xtst.XTestQueryExtension.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+            ]
+            xtst.XTestQueryExtension.restype = ctypes.c_int
             xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
             xtst.XTestFakeMotionEvent.restype = ctypes.c_int
             xtst.XTestFakeRelativeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
@@ -1088,11 +1136,20 @@ class XTestDispatcher:
             dpy = x11.XOpenDisplay((os.environ.get("DISPLAY") or ":0").encode("utf-8"))
             if not dpy:
                 return
+            ev_base, err_base, maj, min_ = ctypes.c_int(), ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+            if not xtst.XTestQueryExtension(dpy, ctypes.byref(ev_base), ctypes.byref(err_base), ctypes.byref(maj), ctypes.byref(min_)):
+                x11.XCloseDisplay(dpy)
+                return
             self._x11 = x11
             self._xtst = xtst
             self._dpy = dpy
             self.available = True
         except Exception:
+            if "dpy" in locals() and dpy and not self.available:
+                try:
+                    x11.XCloseDisplay(dpy)
+                except Exception:
+                    pass
             self.available = False
 
     def move_abs(self, x: int, y: int) -> bool:

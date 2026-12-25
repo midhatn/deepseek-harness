@@ -50,7 +50,7 @@ export function applyApplyPatchTool(ctx: Context, sandbox: FsSandboxController, 
       const policy = await sandbox.resolvePolicy('apply_patch', args, exec)
       const files = await selection.files(exec)
       const result = await executePatch(ctx, files, sandbox, exec, { patch: args.input, policy })
-      sharedReadCache.clear()
+      sharedReadCache.clear(files.resolveOptions.cwd)
       return patchToolValue(result)
     },
     presentCall: args => presentPatchCall(args.input),

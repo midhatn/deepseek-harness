@@ -1,6 +1,67 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import {
+  AttachmentStore,
+  type AttachmentId,
+  type ImageAttachmentLimits,
+  type ImageAttachmentRef,
+  type ImageVariantId,
+  type RequestImageAttachment,
+  type SaveImageAttachment,
+  type StoredImageAttachment,
+} from '@deepseek-ai/dsh-attachment'
+import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
+import * as LlmPiAi from '@deepseek-ai/dsh-llm-pi-ai'
 import { resolveProfiles } from '../src/config.ts'
 import { canonicalJson, evictFilesApiCache, filesApiEndpoint, toPiContext } from '../src/context.ts'
+import { assemble } from './assemble.ts'
+import { closeMockServers, mockServer, textEvents } from './mock-server.ts'
+
+afterEach(async () => {
+  vi.restoreAllMocks()
+  vi.unstubAllEnvs()
+  Reflect.deleteProperty(globalThis, '__dshRecentWorkspaceFiles')
+  await closeMockServers()
+})
+
+class VariantlessImageStore extends AttachmentStore {
+  readonly imageLimits: ImageAttachmentLimits = {
+    maxImageBytes: 64,
+    maxImagesPerMessage: 4,
+    maxMessageImageBytes: 256,
+    maxImagePixels: 64,
+    maxImageDimension: 16,
+    mediaTypes: ['image/png'],
+  }
+
+  validateImage(_input: SaveImageAttachment): Promise<void> {
+    return Promise.reject(new Error('not used'))
+  }
+
+  saveImage(_input: SaveImageAttachment): Promise<ImageAttachmentRef> {
+    return Promise.reject(new Error('not used'))
+  }
+
+  readImage(ref: ImageAttachmentRef): Promise<StoredImageAttachment> {
+    return Promise.resolve({ ref, data: Uint8Array.of(9, 8, 7, 6) })
+  }
+
+  override readImageRequest(value: ImageAttachmentRef): Promise<RequestImageAttachment> {
+    return Promise.resolve({
+      variantId: undefined as unknown as ImageVariantId,
+      attachment: value,
+      data: Uint8Array.of(9, 8, 7, 6),
+      mediaType: value.mediaType,
+      bytes: 4,
+      width: value.width,
+      height: value.height,
+      depth: 'uchar',
+      space: 'srgb',
+      hasAlpha: true,
+    })
+  }
+}
 
 describe('llm-pi-ai Linux Edition upgrades', () => {
   it('canonicalizes nested tool parameter keys and sorts tools deterministically for KV prefix caching', () => {
@@ -21,11 +82,85 @@ describe('llm-pi-ai Linux Edition upgrades', () => {
     expect(Object.keys((ctx.tools?.[1]?.parameters as { properties: Record<string, unknown> }).properties)).toEqual(['a', 'b'])
   })
 
-  it('resolves files API endpoints cleanly and evicts cached entries without throwing', () => {
+  it('resolves files API endpoints cleanly and caches uploads by content hash even without variantId', async () => {
     expect(filesApiEndpoint('http://127.0.0.1:8080/v1')).toBe('http://127.0.0.1:8080/v1/files')
     expect(filesApiEndpoint('http://127.0.0.1:8080/v1/')).toBe('http://127.0.0.1:8080/v1/files')
     expect(filesApiEndpoint('http://127.0.0.1:8080')).toBe('http://127.0.0.1:8080/v1/files')
-    expect(() => { evictFilesApiCache('http://127.0.0.1:8080/v1') }).not.toThrow()
+
+    const baseUrl = 'http://127.0.0.1:18080/v1'
+    const filesUrl = filesApiEndpoint(baseUrl)
+    evictFilesApiCache(baseUrl)
+
+    let uploads = 0
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
+      uploads += 1
+      return Promise.resolve(new Response(JSON.stringify({ id: `file_cached_${uploads}` }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }))
+    })
+
+    const ctx = new Context()
+    const attachments = new VariantlessImageStore(ctx)
+    const ref: ImageAttachmentRef = {
+      attachmentId: brandString<AttachmentId>(`sha256:${'c'.repeat(64)}`),
+      mediaType: 'image/png',
+      bytes: 4,
+      width: 2,
+      height: 2,
+    }
+    const request = {
+      provider: 'local',
+      model: 'test',
+      messages: [{ role: 'user' as const, content: [{ type: 'image' as const, attachment: ref }] }],
+    }
+    const imageCtx = {
+      attachments,
+      resolveImageAccess: () => ({ readonlyPath: '/tmp/image.png' }),
+      filesUpload: { url: filesUrl, headers: {} },
+    }
+
+    const first = await toPiContext(request, imageCtx)
+    const second = await toPiContext(request, imageCtx)
+    expect(uploads).toBe(1)
+    expect(first.messages[0]?.content).toContainEqual({ type: 'image', mimeType: 'image/png', data: 'strata-file://file_cached_1' })
+    expect(second.messages[0]?.content).toContainEqual({ type: 'image', mimeType: 'image/png', data: 'strata-file://file_cached_1' })
+
+    evictFilesApiCache(baseUrl)
+    const third = await toPiContext(request, imageCtx)
+    expect(uploads).toBe(2)
+    expect(third.messages[0]?.content).toContainEqual({ type: 'image', mimeType: 'image/png', data: 'strata-file://file_cached_2' })
+  })
+
+  it('emits both X-Strata-Workspace and X-Strata-Active-Files headers when sendWorkspaceHeaders is enabled', async () => {
+    vi.stubEnv('PI_TEST_KEY', 'test-key')
+    ;(globalThis as { __dshRecentWorkspaceFiles?: { cwd?: string; files: readonly string[] } }).__dshRecentWorkspaceFiles = {
+      cwd: '/workspace/demo',
+      files: ['src/app.ts', 'src/index.ts'],
+    }
+    const server = await mockServer([{ events: textEvents }])
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        local: {
+          api: 'openai-completions',
+          apiKeyEnv: 'PI_TEST_KEY',
+          baseURL: server.url,
+          sendWorkspaceHeaders: true,
+          models: [{ id: 'test-model' }],
+        },
+      },
+    })
+
+    const result = await assemble(ctx, {
+      provider: 'local',
+      model: 'test-model',
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'model', provider: 'local', model: 'test-model' } })],
+    })
+    expect(result.message.content).toEqual([{ type: 'text', text: 'hello' }])
+    expect(server.headers[0]?.['x-strata-workspace']).toBe('/workspace/demo')
+    expect(server.headers[0]?.['x-strata-active-files']).toBe('src/app.ts,src/index.ts')
   })
 
   it('validates imageOffloadByteQuantum, useFilesApi, adaptiveThinking, and sendWorkspaceHeaders', () => {

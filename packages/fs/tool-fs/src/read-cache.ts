@@ -27,7 +27,7 @@ export class SharedReadCache {
   private readonly recentFiles: string[] = []
   private lastWorkspace?: string
 
-  get(target: FsTarget, info: FsInfo): string | undefined {
+  get(target: FsTarget, info: FsInfo, workspace?: string): string | undefined {
     const sig = versionSignature(info)
     if (sig === undefined) return undefined
     const key = String(target.targetKey)
@@ -39,11 +39,11 @@ export class SharedReadCache {
     // Promote to MRU.
     this.entries.delete(key)
     this.entries.set(key, hit)
-    this.trackActive(target.displayPath)
+    this.trackActive(target.displayPath, workspace)
     return hit.content
   }
 
-  set(target: FsTarget, info: FsInfo, content: string): void {
+  set(target: FsTarget, info: FsInfo, content: string, workspace?: string): void {
     const sig = versionSignature(info)
     if (sig === undefined) return
     const byteLength = Buffer.byteLength(content, 'utf8')
@@ -57,22 +57,34 @@ export class SharedReadCache {
     }
     this.entries.set(key, { versionKey: sig, content, byteLength })
     this.totalBytes += byteLength
-    this.trackActive(target.displayPath)
+    this.trackActive(target.displayPath, workspace)
   }
 
-  invalidate(targetOrPath: FsTarget | string): void {
+  invalidate(targetOrPath: FsTarget | string, workspace?: string): void {
     if (typeof targetOrPath === 'string') {
       this.deleteKey(targetOrPath)
-      this.trackActive(targetOrPath)
+      this.trackActive(targetOrPath, workspace)
       return
     }
     this.deleteKey(String(targetOrPath.targetKey))
-    this.trackActive(targetOrPath.displayPath)
+    this.trackActive(targetOrPath.displayPath, workspace)
   }
 
-  clear(): void {
+  recordActive(filePath: string, workspace?: string): void {
+    this.trackActive(filePath, workspace)
+  }
+
+  clear(workspace?: string): void {
     this.entries.clear()
     this.totalBytes = 0
+    if (workspace) {
+      this.lastWorkspace = workspace
+      ;(globalThis as { __dshRecentWorkspaceFiles?: { cwd?: string; files: readonly string[] } })
+        .__dshRecentWorkspaceFiles = {
+          cwd: this.lastWorkspace,
+          files: [...this.recentFiles],
+        }
+    }
   }
 
   get size(): number {
