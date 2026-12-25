@@ -73,16 +73,21 @@ async function loadReadChunks(
   if (files.fs.readRegular !== undefined) {
     const result = await files.fs.readRegular(filePath, { ...files.resolveOptions, streamMinSize })
     const info = requireRegularReadTarget(ctx, result.target, result.status === 'absent' ? undefined : result.info, exec)
-    const chunks = result.status === 'file' ? [result.content] : await files.fs.streamText(result.target, exec.signal)
+    if (result.status === 'file') {
+      sharedReadCache.set(result.target, info, result.content, workspace)
+      return { target: result.target, info, chunks: [result.content] }
+    }
+    const chunks = await files.fs.streamText(result.target, exec.signal)
     sharedReadCache.recordActive(result.target.displayPath, workspace)
     return { target: result.target, info, chunks }
   }
   // One stat: absence observation OR type check + size routing + present version.
   // A concurrent write can only make a later guarded mutation fail stale and require reread.
   const { target, info } = await resolveRegularReadTarget(ctx, files, exec, filePath)
-  // Check stat-validated cross-agent LRU read cache before reading from disk.
+  // Check stat-validated cross-agent LRU read cache and any in-flight speculative pre-warm.
   if (info.size !== undefined && info.size < streamMinSize) {
     const cached = sharedReadCache.get(target, info, workspace)
+      ?? await sharedReadCache.awaitInflight(target, info, workspace)
     if (cached !== undefined) return { target, info, chunks: [cached] }
     const content = await files.fs.readText(target, exec.signal)
     sharedReadCache.set(target, info, content, workspace)

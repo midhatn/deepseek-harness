@@ -40,6 +40,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { ReactLoopInbox, type InboxProjectionState } from './inbox.ts'
 import { RuntimeContextProjection } from './runtime-context.ts'
 import { AssistantStreamAttempt } from './assistant-stream.ts'
+import { StreamReadPrewarmer } from './stream-prewarm.ts'
 
 /** Projected facts consumed by this driver; registration stays with the factory. */
 interface LoopProjections {
@@ -486,6 +487,14 @@ export class ReactLoopAgent implements Agent {
         step,
         (frame) => { this.dispatch.emit('agent/assistant-stream', { frame }) },
       )
+      const prewarm = new StreamReadPrewarmer((paths, prewarmSignal) => {
+        const cwd = this.session.header.cwd
+        this.loopCtx.emit('tool-fs/prewarm', {
+          paths,
+          ...cwd === undefined ? {} : { cwd },
+          signal: prewarmSignal,
+        })
+      }, signal)
       let started = false
       let action: RequestFinishAction
       try {
@@ -497,11 +506,13 @@ export class ReactLoopAgent implements Agent {
         for await (const chunk of stream) {
           signal.throwIfAborted()
           live.push(chunk)
+          prewarm.push(chunk)
         }
         const endTime = Math.max(startTime, Date.now())
         signal.throwIfAborted()
         const finish = live.finish
         if (finish.kind === 'error' || finish.kind === 'aborted') {
+          prewarm.abort()
           live.settle(
             'assistant/attempt',
             () => this.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
@@ -524,6 +535,7 @@ export class ReactLoopAgent implements Agent {
         )
         signal.throwIfAborted()
       } catch (error: unknown) {
+        prewarm.abort()
         if (!started || live.ended) throw error
         try {
           if (signal.aborted) {
