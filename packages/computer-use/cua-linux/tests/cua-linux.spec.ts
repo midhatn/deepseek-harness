@@ -91,4 +91,36 @@ describe('@deepseek-ai/dsh-cua-linux', () => {
     })
     expect(out.trim()).toBe('OK')
   })
+
+  it('supports png0 (zero-deflate lossless) and jpeg fast capture formats in config and helper', () => {
+    const parsedPng0 = Config({ imageFormat: 'png0' })
+    expect(parsedPng0.imageFormat).toBe('png0')
+    expect(parsedPng0.jpegQuality).toBe(85)
+    const parsedJpeg = Config({ imageFormat: 'jpeg', jpegQuality: 90 })
+    expect(parsedJpeg.imageFormat).toBe('jpeg')
+    expect(parsedJpeg.jpegQuality).toBe(90)
+    const env = buildHelperEnv(parsedJpeg, {}, '/tmp/nonexistent-home')
+    expect(env.DSH_CUA_IMAGE_FORMAT).toBe('jpeg')
+    expect(env.DSH_CUA_JPEG_QUALITY).toBe('90')
+
+    const script = [
+      'import importlib.machinery, importlib.util, os',
+      'os.environ["DSH_CUA_JPEG_QUALITY"] = "85"',
+      'loader = importlib.machinery.SourceFileLoader("cua_helper_fmt", os.environ["HELPER"])',
+      'spec = importlib.util.spec_from_loader(loader.name, loader)',
+      'mod = importlib.util.module_from_spec(spec)',
+      'loader.exec_module(mod)',
+      'im = mod._PILImage.new("RGBA", (64, 48), color=(30, 60, 90, 255))',
+      'b0, m0, w0, h0 = mod.encode_pil_image(im, "png0")',
+      'assert m0 == "image/png" and w0 == 64 and h0 == 48 and b0.startswith(b"\\x89PNG")',
+      'bj, mj, wj, hj = mod.encode_pil_image(im, "jpeg")',
+      'assert mj == "image/jpeg" and wj == 64 and hj == 48 and bj.startswith(b"\\xff\\xd8\\xff")',
+      'mod._PROTO_OUT.write("OK\\n"); mod._PROTO_OUT.flush()',
+    ].join('\n')
+    const out = execFileSync('python3', ['-c', script], {
+      encoding: 'utf8',
+      env: { ...process.env, HELPER: HELPER_PATH },
+    })
+    expect(out.trim()).toBe('OK')
+  })
 })

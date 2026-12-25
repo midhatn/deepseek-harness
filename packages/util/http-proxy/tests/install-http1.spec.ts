@@ -5,7 +5,13 @@ const constructed = vi.hoisted(() => [] as { kind: string; options: Record<strin
 
 vi.mock('undici', () => {
   class StubDispatcher {
+    readonly dispatches: Array<{ origin?: unknown; path: string }> = []
+    dispatch(opts: { origin?: unknown; path: string }): boolean {
+      this.dispatches.push({ origin: opts.origin, path: opts.path })
+      return true
+    }
     async close(): Promise<void> {}
+    async destroy(): Promise<void> {}
   }
   class Agent extends StubDispatcher {
     constructor(options: Record<string, unknown>) {
@@ -35,7 +41,7 @@ vi.mock('undici', () => {
   }
 })
 
-import { createRouteDispatcher, installProxyFromEnvironment } from '../src/index.ts'
+import { createRouteDispatcher, installProxyFromEnvironment, isControlRpcPath, UDS_CONTROL_POOL_CONNECTIONS } from '../src/index.ts'
 
 /** A launch environment with exactly the proxy names a case wants. */
 function env(values: Record<string, string>): { get(name: string): { value: string } | undefined } {
@@ -191,6 +197,58 @@ describe('HTTP/2 is opt-out, not the default', () => {
 
       factory('https://api.deepseek.com', {})
       expect((lastOf('ProxyAgent')?.options.connect as Record<string, unknown> | undefined)?.socketPath).toBeUndefined()
+    } finally {
+      await dispatcher.close()
+    }
+  })
+
+  it('routes short UDS control RPCs to a dedicated compact pool while keeping 256 connections for SSE streams', async () => {
+    expect(isControlRpcPath('/v1/sessions/warm')).toBe(true)
+    expect(isControlRpcPath('/v1/files')).toBe(true)
+    expect(isControlRpcPath('/v1/files/abc123')).toBe(true)
+    expect(isControlRpcPath('/health')).toBe(true)
+    expect(isControlRpcPath('/count_tokens')).toBe(true)
+    expect(isControlRpcPath('/v1/models?limit=10')).toBe(true)
+    expect(isControlRpcPath('/v1/chat/completions')).toBe(false)
+    expect(isControlRpcPath('/v1/responses')).toBe(false)
+    expect(isControlRpcPath('/v1/messages')).toBe(false)
+
+    vi.stubEnv('DSH_HTTP_UNIX_SOCKET', '/tmp/local-llm.sock')
+    const dispatcher = await createRouteDispatcher(env({}))
+    try {
+      // Only the 256-conn streaming Agent exists before any control RPC hits UDS.
+      expect(constructed.filter(entry => entry.kind === 'Agent')).toHaveLength(1)
+      expect(lastOf('Agent')?.options.connections).toBe(256)
+
+      // Streaming request stays on the 256-connection streaming Agent.
+      dispatcher.dispatch({ origin: 'http://127.0.0.1:8080', path: '/v1/chat/completions', method: 'POST' }, {})
+      expect(constructed.filter(entry => entry.kind === 'Agent')).toHaveLength(1)
+
+      // Control RPC lazily constructs the compact UDS control Agent (default 24 connections).
+      dispatcher.dispatch({ origin: 'http://127.0.0.1:8080', path: '/v1/sessions/warm', method: 'POST' }, {})
+      const agents = constructed.filter(entry => entry.kind === 'Agent')
+      expect(agents).toHaveLength(2)
+      expect(agents[1]!.options.connections).toBe(UDS_CONTROL_POOL_CONNECTIONS)
+      const controlFactory = agents[1]!.options.factory as (origin: string, options: Record<string, unknown>) => unknown
+      controlFactory('http://127.0.0.1:8080', {})
+      expect(lastOf('Pool')?.options).toMatchObject({
+        connections: UDS_CONTROL_POOL_CONNECTIONS,
+        connect: { noDelay: true, socketPath: '/tmp/local-llm.sock' },
+      })
+    } finally {
+      await dispatcher.close()
+    }
+  })
+
+  it('honors DSH_HTTP_UDS_CONTROL_CONNECTIONS override for the compact UDS control pool', async () => {
+    vi.stubEnv('DSH_HTTP_UNIX_SOCKET', '/tmp/local-llm.sock')
+    vi.stubEnv('DSH_HTTP_UDS_CONTROL_CONNECTIONS', '16')
+    const dispatcher = await createRouteDispatcher(env({}))
+    try {
+      dispatcher.dispatch({ origin: 'http://127.0.0.1:8080', path: '/v1/files', method: 'POST' }, {})
+      const agents = constructed.filter(entry => entry.kind === 'Agent')
+      expect(agents).toHaveLength(2)
+      expect(agents[1]!.options.connections).toBe(16)
     } finally {
       await dispatcher.close()
     }

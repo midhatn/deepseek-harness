@@ -37,7 +37,7 @@
         # without ever mutating token-0 reasoning_effort.
         adaptiveThinking:
           enabled: true
-          toolStepBudget: 3072
+          toolStepBudget: 4096
           softLanding: true
         # Optional workspace hints for local servers supporting zero-VRAM REST retrieval speculation.
         sendWorkspaceHeaders: true
@@ -127,7 +127,9 @@
       config:
         agentPreset: ptc
         offerSkill: true
-        imageFormat: webp
+        # Capture formats: jpeg (fastest ~9 ms & compact), png0 (lossless zero-deflate for large local budgets), png (c1 default), webp (smallest lossless).
+        imageFormat: jpeg
+        jpegQuality: 85
         snapVisionGrid: true
         maxAccessibilityBytes: 65536
         dedupScreenshots: true

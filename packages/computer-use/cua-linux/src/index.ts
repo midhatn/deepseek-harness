@@ -41,8 +41,10 @@ export const inject = ['computerUse', 'tools', 'systemPrompt', 'subprocess', 'ag
 
 /** Linux-specific capture, input, and context-efficiency tuning knobs. */
 export interface LinuxCuaConfig extends CuaConfig {
-  /** Capture encoding format (`png` for strict compatibility, `webp` for 40-85% smaller frames, `auto` selects `png`). */
-  imageFormat: 'auto' | 'png' | 'webp'
+  /** Capture format (`png` c1, `png0` zero-deflate lossless, `jpeg` fast lossy, `webp` lossless, `auto` -> `png`). */
+  imageFormat: 'auto' | 'png' | 'png0' | 'jpeg' | 'webp'
+  /** JPEG quality (50-98) used when `imageFormat` is `'jpeg'`. Defaults to `85`. */
+  jpegQuality: number
   /** Snap screenshots to 42px vision-patch grid multiples while preserving exact native coordinate mapping. */
   snapVisionGrid: boolean
   /** Maximum byte size for a single AT-SPI2 accessibility tree response before clean truncation (`0` = unlimited). */
@@ -62,7 +64,8 @@ export const Config = Schema.object({
   ...CuaConfigFields,
   maxElements: CuaConfigFields.maxElements.max(10_000).default(5000),
   maxDepth: CuaConfigFields.maxDepth.max(100).default(50),
-  imageFormat: Schema.union([Schema.const('auto'), Schema.const('png'), Schema.const('webp')]).default('auto'),
+  imageFormat: Schema.union([Schema.const('auto'), Schema.const('png'), Schema.const('png0'), Schema.const('jpeg'), Schema.const('webp')]).default('auto'),
+  jpegQuality: Schema.number().step(1).min(50).max(98).default(85),
   snapVisionGrid: Schema.boolean().default(false),
   maxAccessibilityBytes: Schema.number().step(1).min(0).default(65_536),
   dedupScreenshots: Schema.boolean().default(false),
@@ -79,7 +82,7 @@ export const Config = Schema.object({
  * @returns Environment map for the spawned Linux helper process.
  */
 export function buildHelperEnv(
-  config: Pick<LinuxCuaConfig, 'imageFormat' | 'snapVisionGrid' | 'maxAccessibilityBytes' | 'dedupScreenshots' | 'useXShm' | 'useXTest' | 'speculativeCapture'>,
+  config: Pick<LinuxCuaConfig, 'imageFormat' | 'snapVisionGrid' | 'maxAccessibilityBytes' | 'dedupScreenshots' | 'useXShm' | 'useXTest' | 'speculativeCapture'> & { jpegQuality?: number },
   baseEnv: NodeJS.ProcessEnv = process.env,
   homeDir: string = homedir(),
 ): NodeJS.ProcessEnv {
@@ -88,6 +91,7 @@ export function buildHelperEnv(
     DISPLAY: baseEnv.DISPLAY || ':0',
     PYTHONUNBUFFERED: '1',
     DSH_CUA_IMAGE_FORMAT: config.imageFormat,
+    DSH_CUA_JPEG_QUALITY: String(config.jpegQuality ?? 85),
     DSH_CUA_SNAP_V41: config.snapVisionGrid ? '1' : '0',
     DSH_CUA_AX_MAX_BYTES: String(config.maxAccessibilityBytes),
     DSH_CUA_DEDUP: config.dedupScreenshots ? '1' : '0',

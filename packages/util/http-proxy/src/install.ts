@@ -71,12 +71,41 @@ function h2Options(options: DispatcherOptions): { readonly allowH2?: boolean } {
   return options.allowH2 === undefined ? {} : { allowH2: options.allowH2 }
 }
 
+/** Default compact UDS connection count for short non-streaming control RPCs (avoids 256-socket open storms). */
+export const UDS_CONTROL_POOL_CONNECTIONS = 24
+
+const CONTROL_RPC_PATH_RE = new RegExp(
+  '^/(?:v\\d+/)?(?:sessions/warm|files(?:/[^/?#]+)?|healthz?|models|messages/count_tokens|count_tokens)/?(?:[?#]|$)',
+  'i',
+)
+
+/**
+ * Determine whether a request path targets a short non-streaming control RPC
+ * (`/v1/sessions/warm`, `/v1/files`, `/health`, `/count_tokens`, `/v1/models`)
+ * that benefits from a compact UDS pool instead of the 256-connection SSE pool.
+ */
+export function isControlRpcPath(path: string): boolean {
+  return CONTROL_RPC_PATH_RE.test(path)
+}
+
+function udsControlPoolConnections(): number {
+  const raw = process.env['DSH_HTTP_UDS_CONTROL_CONNECTIONS']?.trim()
+  if (raw) {
+    const parsed = Number.parseInt(raw, 10)
+    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 256) return parsed
+  }
+  return UDS_CONTROL_POOL_CONNECTIONS
+}
+
 /** High-concurrency keep-alive + zero-timeout + TCP_NODELAY defaults for long-context local & remote LLM streams. */
-function highConcurrencyOptions(options: DispatcherOptions): Pool.Options & { readonly allowH2?: boolean } {
+function highConcurrencyOptions(
+  options: DispatcherOptions,
+  connections = 256,
+): Pool.Options & { readonly allowH2?: boolean } {
   return {
     headersTimeout: 0,
     bodyTimeout: 0,
-    connections: 256,
+    connections,
     keepAliveTimeout: 60_000,
     connect: {
       noDelay: true,
@@ -120,17 +149,95 @@ function directPoolOptions(
   }
 }
 
+function attachUdsControlPool(
+  agent: Dispatcher,
+  createControlAgent: () => Dispatcher,
+): Dispatcher {
+  if (typeof agent.dispatch !== 'function') return agent
+  let controlAgent: Dispatcher | undefined
+  const origDispatch = agent.dispatch.bind(agent)
+  const origClose = typeof agent.close === 'function' ? agent.close.bind(agent) : undefined
+  const origDestroy = typeof agent.destroy === 'function' ? agent.destroy.bind(agent) : undefined
+
+  agent.dispatch = (opts, handler) => {
+    const origin = opts.origin
+    if (
+      origin !== undefined
+      && unixSocketForOrigin(origin) !== undefined
+      && isControlRpcPath(opts.path)
+    ) {
+      controlAgent ??= createControlAgent()
+      return controlAgent.dispatch(opts, handler)
+    }
+    return origDispatch(opts, handler)
+  }
+
+  if (origClose !== undefined) {
+    const closePrimary = origClose
+    function wrappedClose(): Promise<void>
+    function wrappedClose(callback: () => void): void
+    function wrappedClose(callback?: () => void): Promise<void> | void {
+      const secondary = controlAgent
+      controlAgent = undefined
+      if (callback !== undefined) {
+        void Promise.all([
+          closePrimary(),
+          secondary === undefined ? Promise.resolve() : secondary.close(),
+        ]).then(() => { callback() })
+        return
+      }
+      const primary = closePrimary()
+      if (secondary === undefined) return primary
+      return Promise.all([primary, secondary.close()]).then(() => undefined)
+    }
+    agent.close = wrappedClose
+  }
+
+  if (origDestroy !== undefined) {
+    const destroyPrimary = origDestroy
+    function wrappedDestroy(): Promise<void>
+    function wrappedDestroy(err: Error | null): Promise<void>
+    function wrappedDestroy(callback: () => void): void
+    function wrappedDestroy(err: Error | null, callback: () => void): void
+    function wrappedDestroy(
+      errOrCb?: Error | null | (() => void),
+      maybeCb?: () => void,
+    ): Promise<void> | void {
+      const secondary = controlAgent
+      controlAgent = undefined
+      const err = typeof errOrCb === 'function' ? null : (errOrCb ?? null)
+      const cb = typeof errOrCb === 'function' ? errOrCb : maybeCb
+      const done = Promise.all([
+        destroyPrimary(err),
+        secondary === undefined ? Promise.resolve() : secondary.destroy(err),
+      ]).then(() => undefined)
+      if (cb !== undefined) {
+        void done.then(() => { cb() })
+        return
+      }
+      return done
+    }
+    agent.destroy = wrappedDestroy
+  }
+
+  return agent
+}
+
 async function createDirectDispatcher(options: DispatcherOptions = {}): Promise<Dispatcher> {
   const { Agent, Pool } = await import('undici')
   const base = highConcurrencyOptions(options)
   if (!process.env['DSH_HTTP_UNIX_SOCKET']?.trim()) return new Agent(base)
-  return new Agent({
-    ...base,
+  const makeAgent = (poolBase: Pool.Options & { readonly allowH2?: boolean }): Dispatcher => new Agent({
+    ...poolBase,
     factory(origin, passedOptions) {
       const passed = passedOptions as Pool.Options
-      return new Pool(origin, { ...passed, ...directPoolOptions(base, origin) })
+      return new Pool(origin, { ...passed, ...directPoolOptions(poolBase, origin) })
     },
   })
+  return attachUdsControlPool(
+    makeAgent(base),
+    () => makeAgent(highConcurrencyOptions(options, udsControlPoolConnections())),
+  )
 }
 
 /**
@@ -227,7 +334,7 @@ async function createPolicyDispatcher(policy: ProxyPolicy, options: DispatcherOp
   // tolerate an idle h2 session's informational `UND_ERR_INFO` error passes `allowH2: false`
   // instead of changing the process-wide default for every other outbound request.
   const h2 = highConcurrencyOptions(options)
-  return new Agent({
+  const agent = new Agent({
     ...h2,
     factory(origin, passedOptions) {
       // undici declares this parameter as `Object`, discarding the pool options it actually passes.
@@ -239,6 +346,17 @@ async function createPolicyDispatcher(policy: ProxyPolicy, options: DispatcherOp
       // dispatcher never carries: it is constructed with undici's defaults.
       return new Pool(origin, { ...passed, ...directPoolOptions(h2, origin) })
     },
+  })
+  if (!process.env['DSH_HTTP_UNIX_SOCKET']?.trim()) return agent
+  return attachUdsControlPool(agent, () => {
+    const controlBase = highConcurrencyOptions(options, udsControlPoolConnections())
+    return new Agent({
+      ...controlBase,
+      factory(origin, passedOptions) {
+        const passed = passedOptions as Pool.Options
+        return new Pool(origin, { ...passed, ...directPoolOptions(controlBase, origin) })
+      },
+    })
   })
 }
 

@@ -25,3 +25,9 @@ if [[ -x "$HELPER" ]]; then
   echo "[dsh-linux] Verifying Linux Computer Use helper environment..."
   python3 "$HELPER" --check
 fi
+
+# Build the optional zero-overhead native C Linux subprocess launcher (~50-110 ms saved/spawn)
+if command -v node >/dev/null 2>&1 && [[ -f "packages/subprocess/subprocess-local/scripts/build-linux-exec.mjs" ]]; then
+  echo "[dsh-linux] Compiling native Linux subprocess launcher (dsh-subprocess-exec)..."
+  node packages/subprocess/subprocess-local/scripts/build-linux-exec.mjs || true
+fi

@@ -126,8 +126,22 @@ def _probe_ctypes_lib(names: tuple[str, ...]) -> str | None:
 
 
 def encode_pil_image(img: Any, requested_format: str = "auto") -> tuple[bytes, str, int, int]:
-    """Encode a PIL Image as PNG or lossless WebP, returning (bytes, mimeType, width, height)."""
+    """Encode a PIL Image as PNG (c1/c0), JPEG, or lossless WebP, returning (bytes, mimeType, width, height)."""
     fmt = requested_format.strip().lower()
+    if fmt == "png0":
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", compress_level=0)
+        return buf.getvalue(), "image/png", img.width, img.height
+    if fmt in ("jpeg", "jpg"):
+        buf = io.BytesIO()
+        try:
+            raw_q = os.environ.get("DSH_CUA_JPEG_QUALITY", "85").strip()
+            quality = max(50, min(98, int(raw_q))) if raw_q.isdigit() else 85
+            rgb = img if getattr(img, "mode", "RGB") == "RGB" else img.convert("RGB")
+            rgb.save(buf, format="JPEG", quality=quality, optimize=False)
+            return buf.getvalue(), "image/jpeg", img.width, img.height
+        except Exception:
+            pass
     if fmt == "webp":
         buf = io.BytesIO()
         try:
@@ -162,6 +176,10 @@ if "--self-test" in sys.argv[1:]:
         assert compute_dhash(im1) == compute_dhash(im2)
         png_data, png_mime, pw, ph = encode_pil_image(im1, "png")
         assert png_mime == "image/png" and pw == 320 and ph == 240 and png_data.startswith(b"\x89PNG")
+        png0_data, png0_mime, pw0, ph0 = encode_pil_image(im1, "png0")
+        assert png0_mime == "image/png" and pw0 == 320 and ph0 == 240 and png0_data.startswith(b"\x89PNG")
+        jpg_data, jpg_mime, pwj, phj = encode_pil_image(im1, "jpeg")
+        assert jpg_mime == "image/jpeg" and pwj == 320 and phj == 240 and jpg_data.startswith(b"\xff\xd8\xff")
     print(json.dumps({"ok": True, "pil": _PILImage is not None, "displayServer": detect_display_server()}))
     sys.exit(0)
 
@@ -2115,7 +2133,7 @@ class LinuxCuaServer:
                 if _PILImage is not None and (
                     isinstance(crop, dict)
                     or os.environ.get("DSH_CUA_SNAP_V41") == "1"
-                    or os.environ.get("DSH_CUA_IMAGE_FORMAT", "auto").lower() == "webp"
+                    or os.environ.get("DSH_CUA_IMAGE_FORMAT", "auto").strip().lower() in ("webp", "png0", "jpeg", "jpg")
                     or os.environ.get("DSH_CUA_DEDUP") == "1"
                 ):
                     pil_img = _PILImage.open(io.BytesIO(png_bytes)).convert("RGB")
