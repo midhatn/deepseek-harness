@@ -53,6 +53,8 @@ export interface LinuxCuaConfig extends CuaConfig {
   useXShm: boolean
   /** Prefer in-process `libXtst` XTest input dispatch with automatic `xdotool` fallback. */
   useXTest: boolean
+  /** Enable X11-safe speculative post-action MIT-SHM screenshot pre-capture. */
+  speculativeCapture: boolean
 }
 
 /** Validated configuration schema for the Linux CUA provider. */
@@ -66,6 +68,7 @@ export const Config = Schema.object({
   dedupScreenshots: Schema.boolean().default(false),
   useXShm: Schema.boolean().default(true),
   useXTest: Schema.boolean().default(true),
+  speculativeCapture: Schema.boolean().default(true),
 }) satisfies Schema<Record<string, unknown>, LinuxCuaConfig>
 
 /**
@@ -76,7 +79,7 @@ export const Config = Schema.object({
  * @returns Environment map for the spawned Linux helper process.
  */
 export function buildHelperEnv(
-  config: Pick<LinuxCuaConfig, 'imageFormat' | 'snapVisionGrid' | 'maxAccessibilityBytes' | 'dedupScreenshots' | 'useXShm' | 'useXTest'>,
+  config: Pick<LinuxCuaConfig, 'imageFormat' | 'snapVisionGrid' | 'maxAccessibilityBytes' | 'dedupScreenshots' | 'useXShm' | 'useXTest' | 'speculativeCapture'>,
   baseEnv: NodeJS.ProcessEnv = process.env,
   homeDir: string = homedir(),
 ): NodeJS.ProcessEnv {
@@ -90,6 +93,7 @@ export function buildHelperEnv(
     DSH_CUA_DEDUP: config.dedupScreenshots ? '1' : '0',
     DSH_CUA_USE_XSHM: config.useXShm ? '1' : '0',
     DSH_CUA_USE_XTEST: config.useXTest ? '1' : '0',
+    DSH_CUA_SPECULATIVE_CAPTURE: config.speculativeCapture ? '1' : '0',
   }
   if (!env.XAUTHORITY) {
     const defaultXauth = join(homeDir, '.Xauthority')
@@ -144,7 +148,7 @@ function createStdioNativeChannel(
     killTimer = setTimeout(() => {
       try { child.kill('SIGTERM') } catch {}
       setTimeout(() => { try { child.kill('SIGKILL') } catch {} }, 1500).unref()
-    }, Math.min(nativeConfig.graceMs ?? 5000, 3000))
+    }, Math.min(nativeConfig.graceMs, 3000))
     killTimer.unref()
   }
 
@@ -168,7 +172,7 @@ function createStdioNativeChannel(
  * @param ctx - Owning provider context.
  * @param config - Validated helper override, operation bounds, and Linux performance options.
  */
-export async function apply(ctx: Context, config: LinuxCuaConfig): Promise<void> {
+export function apply(ctx: Context, config: LinuxCuaConfig): void {
   const defaultHelper = resolve(fileURLToPath(new URL('../bin/dsh-cua-linux-helper', import.meta.url)))
   const helperPath = config.helperPath ?? defaultHelper
   if (!isAbsolute(helperPath)) {

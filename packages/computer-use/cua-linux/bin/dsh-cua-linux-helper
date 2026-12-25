@@ -14,6 +14,7 @@ Pass `--check` to verify system dependencies and exit.
 
 from __future__ import annotations
 
+import atexit
 import base64
 import ctypes
 import ctypes.util
@@ -28,6 +29,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -930,7 +932,7 @@ class _XImage(ctypes.Structure):
 
 
 class XShmCapturer:
-    """Zero-subprocess X11 MIT-SHM capturer with safe automatic GDK fallback."""
+    """Zero-subprocess persistent X11 MIT-SHM capturer with thread lock and safe GDK fallback."""
 
     IPC_PRIVATE = 0
     IPC_CREAT = 0o1000
@@ -940,6 +942,7 @@ class XShmCapturer:
 
     def __init__(self) -> None:
         self.available = False
+        self._lock = threading.Lock()
         self._x11: Any = None
         self._xext: Any = None
         self._libc: Any = None
@@ -948,6 +951,13 @@ class XShmCapturer:
         self._root: int = 0
         self._visual: Any = None
         self._depth: int = 24
+        self._buf_w: int = 0
+        self._buf_h: int = 0
+        self._shminfo: Any = None
+        self._ximg: Any = None
+        self._shmaddr: Any = None
+        self._nbytes: int = 0
+        self._attached: bool = False
         if os.environ.get("DSH_CUA_USE_XSHM", "1") == "0" or _PILImage is None:
             return
         try:
@@ -1015,6 +1025,7 @@ class XShmCapturer:
             self._visual = x11.XDefaultVisual(dpy, screen)
             self._depth = int(x11.XDefaultDepth(dpy, screen))
             self.available = True
+            atexit.register(self.close)
         except Exception:
             if "dpy" in locals() and dpy and not self.available:
                 try:
@@ -1023,77 +1034,143 @@ class XShmCapturer:
                     pass
             self.available = False
 
-    def capture_region(self, x: int, y: int, width: int, height: int) -> Any | None:
-        if not self.available or width <= 0 or height <= 0 or _PILImage is None:
-            return None
-        shminfo = _XShmSegmentInfo()
-        ximg = None
-        shmaddr = None
-        attached = False
-        handler_installed = False
-        prev_handler = None
-        try:
-            ximg = self._xext.XShmCreateImage(
-                self._dpy, self._visual, self._depth, self.ZPIXMAP, None, ctypes.byref(shminfo), width, height
-            )
-            if not ximg or ximg.contents.bits_per_pixel != 32:
-                return None
-            nbytes = int(ximg.contents.bytes_per_line) * int(ximg.contents.height)
-            shmid = self._libc.shmget(self.IPC_PRIVATE, nbytes, self.IPC_CREAT | 0o600)
-            if shmid < 0:
-                return None
-            shmaddr = self._libc.shmat(shmid, None, 0)
-            self._libc.shmctl(shmid, self.IPC_RMID, None)
-            if not shmaddr or shmaddr == ctypes.c_void_p(-1).value:
-                shmaddr = None
-                return None
-            shminfo.shmid = shmid
-            shminfo.shmaddr = shmaddr
-            shminfo.readOnly = 0
-            ximg.contents.data = shmaddr
-            _X11_ERROR_FLAG[0] = 0
-            prev_handler = self._x11.XSetErrorHandler(_X11_SILENT_ERROR_HANDLER_PTR)
-            handler_installed = True
-            if not self._xext.XShmAttach(self._dpy, ctypes.byref(shminfo)):
-                return None
-            attached = True
-            self._x11.XSync(self._dpy, 0)
-            if _X11_ERROR_FLAG[0]:
-                return None
-            ok = self._xext.XShmGetImage(self._dpy, self._root, ximg, int(x), int(y), self.ALL_PLANES)
-            self._x11.XSync(self._dpy, 0)
-            if not ok or _X11_ERROR_FLAG[0]:
-                return None
-            raw = ctypes.string_at(shmaddr, nbytes)
-            img = _PILImage.frombuffer(
-                "RGB", (width, height), raw, "raw", "BGRX", int(ximg.contents.bytes_per_line), 1
-            ).copy()
-            return img
-        except Exception:
-            return None
-        finally:
-            if attached:
-                try:
-                    self._xext.XShmDetach(self._dpy, ctypes.byref(shminfo))
-                    self._x11.XSync(self._dpy, 0)
-                except Exception:
-                    pass
-            if handler_installed:
+    def _release_buffer_locked(self) -> None:
+        if self._attached and self._dpy and self._shminfo is not None:
+            prev_handler = None
+            try:
+                prev_handler = self._x11.XSetErrorHandler(_X11_SILENT_ERROR_HANDLER_PTR)
+                self._xext.XShmDetach(self._dpy, ctypes.byref(self._shminfo))
+                self._x11.XSync(self._dpy, 0)
+            except Exception:
+                pass
+            finally:
                 try:
                     self._x11.XSetErrorHandler(prev_handler)
                 except Exception:
                     pass
+        self._attached = False
+        if self._ximg:
+            try:
+                self._ximg.contents.data = None
+                self._x11.XDestroyImage(self._ximg)
+            except Exception:
+                pass
+        self._ximg = None
+        if self._shmaddr:
+            try:
+                self._libc.shmdt(self._shmaddr)
+            except Exception:
+                pass
+        self._shmaddr = None
+        self._shminfo = None
+        self._buf_w = 0
+        self._buf_h = 0
+        self._nbytes = 0
+
+    def _ensure_buffer_locked(self, width: int, height: int) -> bool:
+        if self._attached and self._buf_w == width and self._buf_h == height and self._ximg and self._shmaddr:
+            return True
+        self._release_buffer_locked()
+        shminfo = _XShmSegmentInfo()
+        ximg = self._xext.XShmCreateImage(
+            self._dpy, self._visual, self._depth, self.ZPIXMAP, None, ctypes.byref(shminfo), width, height
+        )
+        if not ximg or ximg.contents.bits_per_pixel != 32:
             if ximg:
                 try:
                     ximg.contents.data = None
                     self._x11.XDestroyImage(ximg)
                 except Exception:
                     pass
-            if shmaddr:
+            return False
+        nbytes = int(ximg.contents.bytes_per_line) * int(ximg.contents.height)
+        shmid = self._libc.shmget(self.IPC_PRIVATE, nbytes, self.IPC_CREAT | 0o600)
+        if shmid < 0:
+            ximg.contents.data = None
+            self._x11.XDestroyImage(ximg)
+            return False
+        shmaddr = self._libc.shmat(shmid, None, 0)
+        self._libc.shmctl(shmid, self.IPC_RMID, None)
+        if not shmaddr or shmaddr == ctypes.c_void_p(-1).value:
+            ximg.contents.data = None
+            self._x11.XDestroyImage(ximg)
+            return False
+        shminfo.shmid = shmid
+        shminfo.shmaddr = shmaddr
+        shminfo.readOnly = 0
+        ximg.contents.data = shmaddr
+
+        _X11_ERROR_FLAG[0] = 0
+        prev_handler = self._x11.XSetErrorHandler(_X11_SILENT_ERROR_HANDLER_PTR)
+        attached = False
+        try:
+            if self._xext.XShmAttach(self._dpy, ctypes.byref(shminfo)):
+                attached = True
+                self._x11.XSync(self._dpy, 0)
+            if not attached or _X11_ERROR_FLAG[0]:
+                if attached:
+                    self._xext.XShmDetach(self._dpy, ctypes.byref(shminfo))
+                    self._x11.XSync(self._dpy, 0)
+                ximg.contents.data = None
+                self._x11.XDestroyImage(ximg)
+                self._libc.shmdt(shmaddr)
+                return False
+        finally:
+            try:
+                self._x11.XSetErrorHandler(prev_handler)
+            except Exception:
+                pass
+
+        self._shminfo = shminfo
+        self._ximg = ximg
+        self._shmaddr = shmaddr
+        self._nbytes = nbytes
+        self._buf_w = width
+        self._buf_h = height
+        self._attached = True
+        return True
+
+    def close(self) -> None:
+        with self._lock:
+            self._release_buffer_locked()
+            if self._dpy:
                 try:
-                    self._libc.shmdt(shmaddr)
+                    self._x11.XCloseDisplay(self._dpy)
                 except Exception:
                     pass
+                self._dpy = None
+            self.available = False
+
+    def capture_region(self, x: int, y: int, width: int, height: int) -> Any | None:
+        if not self.available or width <= 0 or height <= 0 or _PILImage is None:
+            return None
+        with self._lock:
+            if not self.available or not self._dpy:
+                return None
+            handler_installed = False
+            prev_handler = None
+            try:
+                if not self._ensure_buffer_locked(width, height):
+                    return None
+                _X11_ERROR_FLAG[0] = 0
+                prev_handler = self._x11.XSetErrorHandler(_X11_SILENT_ERROR_HANDLER_PTR)
+                handler_installed = True
+                ok = self._xext.XShmGetImage(self._dpy, self._root, self._ximg, int(x), int(y), self.ALL_PLANES)
+                self._x11.XSync(self._dpy, 0)
+                if not ok or _X11_ERROR_FLAG[0]:
+                    return None
+                raw = ctypes.string_at(self._shmaddr, self._nbytes)
+                return _PILImage.frombuffer(
+                    "RGB", (width, height), raw, "raw", "BGRX", int(self._ximg.contents.bytes_per_line), 1
+                ).copy()
+            except Exception:
+                return None
+            finally:
+                if handler_installed:
+                    try:
+                        self._x11.XSetErrorHandler(prev_handler)
+                    except Exception:
+                        pass
 
 
 class XTestDispatcher:
@@ -1177,6 +1254,163 @@ class XTestDispatcher:
 _XSHM = XShmCapturer()
 _XTEST = XTestDispatcher()
 
+MUTATING_METHODS = frozenset({
+    "click", "drag", "scroll", "typeText", "paste", "pressKey",
+    "sendKeyEvent", "activate", "show", "invoke", "setValue",
+})
+
+
+class SpeculativeCapturer:
+    """
+    X11-safe speculative post-action screenshot capturer.
+
+    Runs strictly on `_XSHM`'s isolated X11 Display connection (NEVER touches GDK/Wnck on
+    background threads) after a short settle delay (`DSH_CUA_SPECULATIVE_DELAY_MS`, default 80ms)
+    and stores pre-encoded frames keyed by `(window_id, action_seq, bounds)`.
+
+    CRITICAL INVARIANT: Never mutates `last_dhash_by_window` off the main thread — dedup state
+    only advances when a real `screenshot` RPC actually consumes a matching cached entry.
+    """
+
+    def __init__(
+        self,
+        get_action_seq: Any,
+        capture_fn: Any | None = None,
+        delay_ms: int | None = None,
+        ttl_ms: int | None = None,
+    ) -> None:
+        self._get_action_seq = get_action_seq
+        self._capture_fn = capture_fn if capture_fn is not None else _XSHM.capture_region
+        self._delay_s = max(0.0, float(
+            delay_ms if delay_ms is not None else int(os.environ.get("DSH_CUA_SPECULATIVE_DELAY_MS", "80") or "80")
+        ) / 1000.0)
+        self._ttl_s = max(0.05, float(
+            ttl_ms if ttl_ms is not None else int(os.environ.get("DSH_CUA_SPECULATIVE_TTL_MS", "750") or "750")
+        ) / 1000.0)
+        self._lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+        self._inflight_key: tuple[str, int] | None = None
+        self._inflight_event: threading.Event | None = None
+        self._cache: dict[str, dict[str, Any]] = {}
+        self._closed = False
+
+    def invalidate(self, window_id: str | None = None) -> None:
+        with self._lock:
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            if window_id is None:
+                self._cache.clear()
+            else:
+                self._cache.pop(window_id, None)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            self._cache.clear()
+
+    def schedule(
+        self,
+        window_id: str,
+        action_seq: int,
+        capture_rect: tuple[int, int, int, int],
+        out_bounds: dict[str, int],
+    ) -> None:
+        if _PILImage is None:
+            return
+        with self._lock:
+            if self._closed:
+                return
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            bounds_copy = dict(out_bounds)
+            timer = threading.Timer(
+                self._delay_s,
+                self._worker,
+                args=(window_id, action_seq, capture_rect, bounds_copy),
+            )
+            timer.daemon = True
+            self._timer = timer
+            timer.start()
+
+    def _worker(
+        self,
+        window_id: str,
+        action_seq: int,
+        capture_rect: tuple[int, int, int, int],
+        out_bounds: dict[str, int],
+    ) -> None:
+        ev = threading.Event()
+        with self._lock:
+            if self._closed or self._get_action_seq() != action_seq:
+                return
+            self._inflight_key = (window_id, action_seq)
+            self._inflight_event = ev
+        try:
+            cx, cy, cw, ch = capture_rect
+            pil_img = self._capture_fn(cx, cy, cw, ch)
+            if pil_img is None:
+                return
+            if self._get_action_seq() != action_seq:
+                return
+            image_hash = compute_dhash(pil_img) if os.environ.get("DSH_CUA_DEDUP") == "1" else None
+            if os.environ.get("DSH_CUA_SNAP_V41") == "1":
+                sw, sh = solve_vision_grid(pil_img.width, pil_img.height)
+                if (sw, sh) != (pil_img.width, pil_img.height):
+                    resample = getattr(_PILImage, "Resampling", _PILImage).LANCZOS
+                    pil_img = pil_img.resize((sw, sh), resample)
+            img_bytes, mime_type, pw, ph = encode_pil_image(pil_img, os.environ.get("DSH_CUA_IMAGE_FORMAT", "auto"))
+            encoded = base64.b64encode(img_bytes).decode("ascii")
+            now = time.monotonic()
+            with self._lock:
+                if not self._closed and self._get_action_seq() == action_seq:
+                    self._cache[window_id] = {
+                        "action_seq": action_seq,
+                        "bounds": out_bounds,
+                        "mimeType": mime_type,
+                        "data": encoded,
+                        "pixelWidth": pw,
+                        "pixelHeight": ph,
+                        "imageHash": image_hash,
+                        "captured_at": now,
+                    }
+        except Exception:
+            pass
+        finally:
+            with self._lock:
+                if self._inflight_event is ev:
+                    self._inflight_key = None
+                    self._inflight_event = None
+            ev.set()
+
+    def consume(
+        self,
+        window_id: str,
+        action_seq: int,
+        out_bounds: dict[str, int],
+    ) -> dict[str, Any] | None:
+        wait_ev: threading.Event | None = None
+        with self._lock:
+            if self._inflight_key == (window_id, action_seq) and self._inflight_event is not None:
+                wait_ev = self._inflight_event
+        if wait_ev is not None:
+            wait_ev.wait(0.2)
+        with self._lock:
+            entry = self._cache.pop(window_id, None)
+        if entry is None:
+            return None
+        if entry["action_seq"] != action_seq:
+            return None
+        if entry["bounds"] != out_bounds:
+            return None
+        if (time.monotonic() - float(entry["captured_at"])) > self._ttl_s:
+            return None
+        return entry
+
 
 def capture_window_png(wnck_win: Any, bounds: dict[str, int]) -> tuple[bytes, int, int]:
     xid = wnck_win.get_xid()
@@ -1229,6 +1463,9 @@ class LinuxCuaServer:
         self.held_mouse: list[dict[str, Any]] = []
         self.cancelled_ids: set[str] = set()
         self.last_dhash_by_window: dict[str, str] = {}
+        self._action_seq: int = 0
+        self._last_resolved_window: tuple[str, dict[str, int]] | None = None
+        self._spec = SpeculativeCapturer(lambda: self._action_seq)
 
     def _emit(self, obj: dict[str, Any]) -> None:
         _PROTO_OUT.write(json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n")
@@ -1249,9 +1486,11 @@ class LinuxCuaServer:
             if window_id not in by_id:
                 raise NativeFailure("WINDOW_NOT_FOUND", f"Window {window_id!r} not found for {rec['name']!r}")
             w_info = next(x for x in win_list if x["windowId"] == window_id)
+            self._last_resolved_window = (w_info["windowId"], dict(w_info["bounds"]))
             return w_info, by_id[window_id], w_info["bounds"], win_list, focused_id
         chosen_id = focused_id if (focused_id and focused_id in by_id) else win_list[0]["windowId"]
         w_info = next(x for x in win_list if x["windowId"] == chosen_id)
+        self._last_resolved_window = (w_info["windowId"], dict(w_info["bounds"]))
         return w_info, by_id[chosen_id], w_info["bounds"], win_list, focused_id
 
     def _permission_status(self) -> dict[str, Any]:
@@ -1821,6 +2060,25 @@ class LinuxCuaServer:
                 "height": max(1, int(bounds["height"])),
             }
             crop = params.get("crop")
+            if not isinstance(crop, dict):
+                spec_hit = self._spec.consume(w_info["windowId"], self._action_seq, out_bounds)
+                if spec_hit is not None:
+                    res: dict[str, Any] = {
+                        "mimeType": spec_hit["mimeType"],
+                        "data": spec_hit["data"],
+                        "pixelWidth": spec_hit["pixelWidth"],
+                        "pixelHeight": spec_hit["pixelHeight"],
+                        "windowId": w_info["windowId"],
+                        "bounds": out_bounds,
+                        "coordinateSpace": "window-pixels",
+                    }
+                    image_hash = spec_hit.get("imageHash")
+                    if image_hash is not None and os.environ.get("DSH_CUA_DEDUP") == "1":
+                        prev_hash = self.last_dhash_by_window.get(w_info["windowId"])
+                        res["imageHash"] = image_hash
+                        res["unchanged"] = prev_hash == image_hash
+                        self.last_dhash_by_window[w_info["windowId"]] = image_hash
+                    return res
             pil_img = None
             if _XSHM.available and _PILImage is not None:
                 root = Gdk.get_default_root_window()
@@ -2294,15 +2552,50 @@ class LinuxCuaServer:
                 params = msg.get("params") or {}
                 if not isinstance(req_id, str) or not isinstance(method, str):
                     continue
+                is_mutating = method in MUTATING_METHODS
+                if is_mutating:
+                    self._action_seq += 1
+                    self._last_resolved_window = None
+                    self._spec.invalidate()
                 try:
                     result = self.dispatch(req_id, method, params)
                     self._emit({"id": req_id, "result": result})
+                    if (
+                        is_mutating
+                        and self._last_resolved_window is not None
+                        and _XSHM.available
+                        and _PILImage is not None
+                        and os.environ.get("DSH_CUA_SPECULATIVE_CAPTURE", "1") != "0"
+                    ):
+                        wid, wb = self._last_resolved_window
+                        root = Gdk.get_default_root_window()
+                        if root is not None:
+                            rw, rh = root.get_width(), root.get_height()
+                            out_b = {
+                                "x": int(wb["x"]),
+                                "y": int(wb["y"]),
+                                "width": max(1, int(wb["width"])),
+                                "height": max(1, int(wb["height"])),
+                            }
+                            cx = max(0, min(out_b["x"], rw - 1))
+                            cy = max(0, min(out_b["y"], rh - 1))
+                            cw = max(1, min(out_b["width"], rw - cx))
+                            ch = max(1, min(out_b["height"], rh - cy))
+                            self._spec.schedule(wid, self._action_seq, (cx, cy, cw, ch), out_b)
                 except NativeFailure as nf:
                     self._emit({"id": req_id, "error": {"code": nf.code, "message": nf.message}})
                 except Exception as exc:
                     sys.stderr.write(f"[dsh-cua-linux-helper] error in {method}: {exc!r}\n")
                     self._emit({"id": req_id, "error": {"code": "NATIVE_ERROR", "message": str(exc)}})
         finally:
+            try:
+                self._spec.close()
+            except Exception:
+                pass
+            try:
+                _XSHM.close()
+            except Exception:
+                pass
             try:
                 self.release_all_held_inputs()
             except Exception:
