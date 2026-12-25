@@ -7,15 +7,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/midhatn/deepseek-harness.git",
+    "url": "git+https://github.com/deepseek-ai/deepseek-harness.git",
     "directory": "packages/computer-use/cua-linux"
   },
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/types/index.d.ts",
-  "bin": {
-    "dsh-cua-linux-helper": "./bin/dsh-cua-linux-helper"
-  },
   "exports": {
     ".": {
       "types": "./lib/types/index.d.ts",
@@ -25,13 +22,12 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "bin/dsh-cua-linux-helper",
     "lib/index.js",
+    "bin/dsh-cua-linux-helper",
     "lib/types/**/*.d.ts",
     "lib/types/**/*.d.ts.map",
     "lib/**/*.js.map",
-    "src",
-    "README.md"
+    "src"
   ],
   "license": "MIT",
   "peerDependencies": {
