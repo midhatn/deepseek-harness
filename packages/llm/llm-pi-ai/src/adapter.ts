@@ -46,6 +46,7 @@ import { brandString } from '@deepseek-ai/dsh-brand'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import type { ResolvedPiAiProviderProfile } from './config.ts'
 import { evictFilesApiCache, filesApiEndpoint, requestImageTarget, toPiContext } from './context.ts'
+import { buildWarmSnapshot, SessionWarmController } from './warm.ts'
 import { resolveImageRequestBudget } from './image-policy.ts'
 import { conversationUpdates, createModels, getSupportedThinkingLevels } from './models.ts'
 import { toStreamChunks } from './stream.ts'
@@ -267,6 +268,9 @@ function requestHeaders(
 export class PiAiAdapter extends LlmAdapter {
   private snapshot: PiAiSnapshot | undefined
 
+  /** Focus-triggered `POST /v1/sessions/warm` pre-warmer for loaded sessions. */
+  private readonly warmer = new SessionWarmController()
+
   constructor(private readonly config: PiAiAdapterOptions) {
     super()
   }
@@ -412,6 +416,11 @@ export class PiAiAdapter extends LlmAdapter {
     })
   }
 
+  /** Best-effort focus pre-warm for an already-loaded session; returns true when a warm HTTP 2xx landed. */
+  warmSession(sessionId: string): Promise<boolean> {
+    return this.warmer.warm(sessionId, this.config.profiles, this.config.resolveApiKey)
+  }
+
   stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     return this.streamWithSnapshot(options, this.current())
   }
@@ -445,6 +454,14 @@ export class PiAiAdapter extends LlmAdapter {
       options.reasoningEffort ?? profile.reasoning,
     )
     const apiKey = await this.config.resolveApiKey(options.provider, profile)
+
+    const sessionKey = options.sessionId === undefined ? undefined : String(options.sessionId)
+    if (sessionKey !== undefined) {
+      this.warmer.markStreamStart(sessionKey)
+      if (model.baseUrl) {
+        this.warmer.recordSnapshot(sessionKey, buildWarmSnapshot(request, model.baseUrl, reasoning))
+      }
+    }
 
     const consumer = new AbortController()
     const upstream = options.signal === undefined
@@ -569,6 +586,7 @@ export class PiAiAdapter extends LlmAdapter {
       }
       throw error
     } finally {
+      if (sessionKey !== undefined) this.warmer.markStreamEnd(sessionKey)
       consumer.abort('pi-ai stream consumer stopped')
     }
   }

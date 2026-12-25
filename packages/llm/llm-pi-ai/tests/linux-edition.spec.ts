@@ -14,7 +14,8 @@ import {
 import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
 import * as LlmPiAi from '@deepseek-ai/dsh-llm-pi-ai'
 import { resolveProfiles } from '../src/config.ts'
-import { canonicalJson, evictFilesApiCache, filesApiEndpoint, toPiContext } from '../src/context.ts'
+import { canonicalJson, evictFilesApiCache, filesApiEndpoint, sessionsWarmEndpoint, toPiContext } from '../src/context.ts'
+import { buildWarmSnapshot, SessionWarmController } from '../src/warm.ts'
 import { assemble } from './assemble.ts'
 import { closeMockServers, mockServer, textEvents } from './mock-server.ts'
 
@@ -191,5 +192,86 @@ describe('llm-pi-ai Linux Edition upgrades', () => {
         models: [{ id: 'test-model' }],
       },
     })).toThrow(/imageOffloadByteQuantum/u)
+  })
+
+  it('triggers POST /v1/sessions/warm on session focus with debounce, streaming guard, and 404 negative cache', async () => {
+    expect(sessionsWarmEndpoint('http://127.0.0.1:8080/v1')).toBe('http://127.0.0.1:8080/v1/sessions/warm')
+    expect(sessionsWarmEndpoint('http://127.0.0.1:8080')).toBe('http://127.0.0.1:8080/v1/sessions/warm')
+
+    const profiles = resolveProfiles({
+      local: {
+        api: 'openai-completions',
+        baseURL: 'http://127.0.0.1:18081/v1',
+        warmOnFocus: true,
+        warmCooldownMs: 15_000,
+        models: [{ id: 'test-model' }],
+      },
+    })
+    expect(profiles.get('local')?.warmOnFocus).toBe(true)
+    expect(profiles.get('local')?.warmCooldownMs).toBe(15_000)
+
+    const warmer = new SessionWarmController()
+    const snap = buildWarmSnapshot({
+      provider: 'local',
+      model: 'test-model',
+      system: 'Be concise.',
+      messages: [createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'model', provider: 'local', model: 'test-model' } })],
+      tools: [
+        { name: 'zeta', description: 'z', parameters: { type: 'object', properties: { b: { type: 'string' }, a: { type: 'number' } } } },
+        { name: 'alpha', description: 'a', parameters: { type: 'object', properties: {} } },
+      ],
+    }, 'http://127.0.0.1:18081/v1', 'max')
+    warmer.recordSnapshot('sess-1', snap)
+
+    const sent: { url: string; body: Record<string, unknown> }[] = []
+    let statusToReturn = 200
+    vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const raw = typeof init?.body === 'string' ? init.body : '{}'
+      sent.push({ url, body: JSON.parse(raw) as Record<string, unknown> })
+      return Promise.resolve(new Response(JSON.stringify({ status: 'warmed', restored_tokens: 128 }), {
+        status: statusToReturn,
+        headers: { 'content-type': 'application/json' },
+      }))
+    })
+
+    let clock = 100_000
+    const resolveKey = (): Promise<string | undefined> => Promise.resolve('local-key')
+
+    // 1. Skipped while actively streaming
+    warmer.markStreamStart('sess-1')
+    expect(await warmer.warm('sess-1', () => profiles, resolveKey, () => clock)).toBe(false)
+    expect(sent).toHaveLength(0)
+    warmer.markStreamEnd('sess-1')
+
+    // 2. Fires canonical POST /v1/sessions/warm payload when idle
+    expect(await warmer.warm('sess-1', () => profiles, resolveKey, () => clock)).toBe(true)
+    expect(sent).toHaveLength(1)
+    expect(sent[0]?.url).toBe('http://127.0.0.1:18081/v1/sessions/warm')
+    expect(sent[0]?.body).toMatchObject({
+      model: 'test-model',
+      reasoning_effort: 'max',
+      messages: [
+        { role: 'system', content: 'Be concise.' },
+        { role: 'user', content: 'hello' },
+      ],
+    })
+    expect((sent[0]?.body['tools'] as { function: { name: string } }[]).map(t => t.function.name)).toEqual(['alpha', 'zeta'])
+
+    // 3. Debounced within warmCooldownMs
+    clock += 5_000
+    expect(await warmer.warm('sess-1', () => profiles, resolveKey, () => clock)).toBe(false)
+    expect(sent).toHaveLength(1)
+
+    // 4. Negative-caches HTTP 404 for 10 minutes
+    clock += 20_000
+    statusToReturn = 404
+    expect(await warmer.warm('sess-1', () => profiles, resolveKey, () => clock)).toBe(false)
+    expect(sent).toHaveLength(2)
+
+    clock += 60_000
+    statusToReturn = 200
+    expect(await warmer.warm('sess-1', () => profiles, resolveKey, () => clock)).toBe(false)
+    expect(sent).toHaveLength(2)
   })
 })

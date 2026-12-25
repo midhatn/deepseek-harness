@@ -219,6 +219,13 @@ export interface PiAiProviderProfile {
    * supporting zero-VRAM workspace retrieval speculation (`REST`). Defaults to `false`.
    */
   sendWorkspaceHeaders?: boolean
+  /**
+   * Fire-and-forget `POST <baseURL>/sessions/warm` on session focus so local inference servers
+   * pre-warm L2 Host-RAM KV slots before the user submits the next prompt. Defaults to `false`.
+   */
+  warmOnFocus?: boolean
+  /** Minimum milliseconds between duplicate focus-warm calls for an unchanged session. Default: 15000. */
+  warmCooldownMs?: number
   /** Fixed divisor of maxRequestImageBytes when allocating hard per-image budgets; independent of current image count. Default: 20. */
   requestImageBudgetCount?: number
   /** Total-pixel budget for each deterministic inline request version. */
@@ -264,6 +271,10 @@ export interface ResolvedPiAiProviderProfile
   }
   /** Whether to attach `X-Strata-Workspace` / `X-Strata-Active-Files` headers. */
   sendWorkspaceHeaders: boolean
+  /** Whether to pre-warm local server L2 KV slots via `POST /v1/sessions/warm` on session focus. */
+  warmOnFocus: boolean
+  /** Cooldown interval in milliseconds between duplicate focus-warm triggers. */
+  warmCooldownMs: number
   /** Positive fixed divisor of the aggregate image-byte budget after defaulting. */
   requestImageBudgetCount: number
   /** Positive total-pixel request-version budget after defaulting. */
@@ -436,6 +447,8 @@ const profile = z.object({
     softLanding: z.boolean().default(true),
   }),
   sendWorkspaceHeaders: z.boolean().default(false),
+  warmOnFocus: z.boolean().default(false),
+  warmCooldownMs: z.number().step(1).min(1).default(15_000),
   requestImageBudgetCount: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_REQUEST_IMAGE_BUDGET_COUNT),
   requestImagePixelBudget: z.number().step(1).min(1).default(DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET),
   requestImageMaxDimension: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
@@ -596,6 +609,11 @@ export function resolveProfiles(
       }
       : undefined
     const sendWorkspaceHeaders = source.sendWorkspaceHeaders === true
+    const warmOnFocus = source.warmOnFocus === true
+    const warmCooldownMs = source.warmCooldownMs ?? 15_000
+    if (!Number.isSafeInteger(warmCooldownMs) || warmCooldownMs <= 0) {
+      throw new Error(`llm-pi-ai: provider "${provider}" warmCooldownMs must be a positive safe integer`)
+    }
     const requestImagePixelBudget = source.requestImagePixelBudget ?? DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET
     if (!Number.isSafeInteger(requestImagePixelBudget) || requestImagePixelBudget <= 0) {
       throw new Error(`llm-pi-ai: provider "${provider}" requestImagePixelBudget must be a positive safe integer`)
@@ -665,6 +683,8 @@ export function resolveProfiles(
       useFilesApi,
       ...adaptiveThinking === undefined ? {} : { adaptiveThinking },
       sendWorkspaceHeaders,
+      warmOnFocus,
+      warmCooldownMs,
       requestImagePixelBudget,
       requestImageBudgetCount,
       retryPolicy: resolveRetryPolicy(retryPolicy, `llm-pi-ai: provider "${provider}" retryPolicy`),

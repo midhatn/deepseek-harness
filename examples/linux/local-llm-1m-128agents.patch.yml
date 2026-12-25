@@ -41,6 +41,9 @@
           softLanding: true
         # Optional workspace hints for local servers supporting zero-VRAM REST retrieval speculation.
         sendWorkspaceHeaders: true
+        # Pre-warm server L2 Host-RAM KV slots on session open/focus (<35 ms, zero image I/O)
+        warmOnFocus: true
+        warmCooldownMs: 15000
         reasoning: max
         compat:
           thinkingFormat: openai

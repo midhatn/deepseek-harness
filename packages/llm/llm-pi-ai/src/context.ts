@@ -109,6 +109,12 @@ export function filesApiEndpoint(baseURL: string): string {
   return root.endsWith('/v1') ? `${root}/files` : `${root}/v1/files`
 }
 
+/** Resolve the OpenAI-compatible `/v1/sessions/warm` endpoint for a provider base URL. */
+export function sessionsWarmEndpoint(baseURL: string): string {
+  const root = baseURL.replace(/\/+$/u, '')
+  return root.endsWith('/v1') ? `${root}/sessions/warm` : `${root}/v1/sessions/warm`
+}
+
 /** Evict cached uploaded file references for a base URL (e.g., after local server restart). */
 export function evictFilesApiCache(baseURL: string): void {
   if (!baseURL) return
@@ -201,11 +207,16 @@ function piTool(tool: NonNullable<GenerateOptions['tools']>[number]): PiTool {
   return { name: tool.name, description: tool.description, parameters: canonicalJson(tool.parameters) }
 }
 
-function toolsOf(options: GenerateOptions): PiTool[] | undefined {
+/** Build canonicalized, alphabetically sorted tool declarations matching live inference serialization. */
+export function canonicalToolsOf(options: GenerateOptions): PiTool[] | undefined {
   return options.tools
     ?.filter(tool => !tool.deferLoading)
     .map(piTool)
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+}
+
+function toolsOf(options: GenerateOptions): PiTool[] | undefined {
+  return canonicalToolsOf(options)
 }
 
 /** The request split into pi-ai's initial `systemPrompt` slot and the history that converts to `messages`. */
