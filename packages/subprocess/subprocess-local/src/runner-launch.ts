@@ -2,7 +2,7 @@
 
 import type { StdioOptions } from 'node:child_process'
 import { accessSync, constants as fsConstants, lstatSync, statSync } from 'node:fs'
-import { extname, isAbsolute } from 'node:path'
+import { dirname, extname, isAbsolute, join } from 'node:path'
 import { inspect } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import type { SubprocessSpawnSpec } from '@deepseek-ai/dsh-subprocess'
@@ -39,6 +39,41 @@ export function spawnRunnerInvocation(): RunnerInvocation {
     import.meta.resolve('tsx/esm'),
     fileURLToPath(new URL('./bin.ts', import.meta.url)),
   ]
+}
+
+/**
+ * Resolve the compiled native C Linux one-shot exec launcher (`lib/dsh-subprocess-exec`)
+ * when available and executable, avoiding per-spawn Node.js + koffi startup (~50-110 ms/spawn).
+ * Disable with `DSH_SUBPROCESS_NATIVE_EXEC=0` to force the JavaScript runner.
+ * @returns single-element executable invocation, or `undefined` when unavailable.
+ */
+export function resolveLinuxNativeExecInvocation(): RunnerInvocation | undefined {
+  if (process.platform !== 'linux' || process.env['DSH_SUBPROCESS_NATIVE_EXEC'] === '0') {
+    return undefined
+  }
+  const moduleDir = dirname(fileURLToPath(import.meta.url))
+  const candidates = [
+    join(moduleDir, 'dsh-subprocess-exec'),
+    join(dirname(moduleDir), 'lib', 'dsh-subprocess-exec'),
+  ]
+  for (const candidate of candidates) {
+    try {
+      accessSync(candidate, fsConstants.X_OK)
+      return [candidate]
+    } catch {
+      // Try next layout candidate or fall back to the JS runner.
+    }
+  }
+  return undefined
+}
+
+/**
+ * Resolve the Linux scope bootstrap invocation, preferring the tiny native C exec helper
+ * when compiled and falling back transparently to {@link spawnRunnerInvocation}.
+ * @returns executable and arguments for Linux transient-scope launches.
+ */
+export function linuxRunnerInvocation(): RunnerInvocation {
+  return resolveLinuxNativeExecInvocation() ?? spawnRunnerInvocation()
 }
 
 /**
