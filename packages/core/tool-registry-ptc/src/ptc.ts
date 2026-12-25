@@ -821,6 +821,16 @@ export function createRunCodeTransport(
                   })
                   state.releasing = releasing
                 })
+                // DISC #14401: release retained PTC worker processes when a session is archived.
+                const onArchived = (request: { sessionId: string }): void => {
+                  if (request.sessionId !== agent.session.id || calls.isActive(agent.session.id)) return
+                  const releasing = calls.reset(agent.session.id, () => runtime.release(agent)).catch(() => undefined).finally(() => {
+                    if (state.releasing === releasing) delete state.releasing
+                  })
+                  state.releasing = releasing
+                }
+                ;(agent.ctx as unknown as { on(event: string, listener: (req: { sessionId: string }) => void): () => void })
+                  .on('workspace/session-archived', onArchived)
                 state.runtimes.add(provider)
               }
             }

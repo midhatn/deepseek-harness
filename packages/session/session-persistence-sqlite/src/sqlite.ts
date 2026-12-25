@@ -48,7 +48,7 @@ const SQLITE_BUSY = 5, SQLITE_CORRUPT = 11, SQLITE_NOTADB = 26
  */
 const CODEC_GROUP_EVENTS = 256
 /** SQLite busy handler wait for a locked database before an operation fails; a protocol constant shared by every opener. */
-const BUSY_TIMEOUT_MS = 5000
+const BUSY_TIMEOUT_MS = Number(process.env['DSH_SQLITE_BUSY_TIMEOUT_MS']) || 5000
 /** Maximum intentional wait before a routed live session batch starts writing; matches the JSONL backend. */
 const LIVE_WRITE_BATCH_MAX_DELAY_MS = 200
 /** Admitted live events that start a write before the delay elapses, bounding one handle's batch. */
@@ -413,7 +413,7 @@ export class SqliteStore {
       // Readers can acquire a snapshot as soon as schema creation commits.
       // A 16 KiB page cuts the padding that large `data` values leave at the end of a page: 1.3% of a 370 MB store,
       // against 6% more per-page slack in a small one. WAL requires the change before the first write.
-      opened.exec('PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA page_size = 16384; PRAGMA journal_size_limit = 67108864;')
+      opened.exec('PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA page_size = 16384; PRAGMA journal_size_limit = 67108864; PRAGMA mmap_size = 268435456; PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY;')
       const deadline = performance.now() + BUSY_TIMEOUT_MS
       for (;;) {
         try { opened.exec('PRAGMA journal_mode = WAL'); break }

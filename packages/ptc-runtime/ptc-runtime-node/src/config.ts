@@ -42,6 +42,8 @@ export interface Config {
   stopGraceMs?: number
   /** Managed process termination and output-drain grace in milliseconds. */
   graceMs?: number
+  /** Idle TTL in milliseconds before reaping an inactive retained PTC worker (`0` disables reaping). Defaults to 30 minutes. */
+  idleTtlMs?: number
 }
 
 /** Configuration after Loader defaults and executable selection. */
@@ -60,6 +62,7 @@ export const NodeConfig: z<Config> = z.object({
   maxPendingCalls: z.number().default(128),
   stopGraceMs: z.number().default(3_000),
   graceMs: z.number().default(3_000),
+  idleTtlMs: z.number().min(0).default(1_800_000),
   launch: z.union([
     z.object({ kind: z.const('node-script').required(), executable: z.string().required(), bootstrapPath: z.string() }),
     z.object({ kind: z.const('embedded').required(), executable: z.string().required() }),

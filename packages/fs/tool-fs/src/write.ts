@@ -14,6 +14,7 @@ import type {} from '@deepseek-ai/dsh-fs'
 import { computeHunkDiffs, diffsFromMeta, pathFromMeta } from './diff.ts'
 import { remediateFsError } from './error.ts'
 import { mutationResult } from './mutation-result.ts'
+import { sharedReadCache } from './read-cache.ts'
 import type { CallFileSelection } from './exec-host.ts'
 import type { FsSandboxController } from './sandbox.ts'
 
@@ -128,6 +129,7 @@ export function applyWriteTool(ctx: Context, sandbox: FsSandboxController, withE
         // stable model-facing diagnostic; anything else passes through.
         throw remediateFsError(sandbox.mapError(error, policy), target.displayPath)
       }
+      sharedReadCache.invalidate(target)
       return mutationResult(ctx, files.fs, target, outcome, exec)
     },
     // Pure display: a diff card. A call-time presenter has no access to prior

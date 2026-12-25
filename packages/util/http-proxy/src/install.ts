@@ -71,6 +71,22 @@ function h2Options(options: DispatcherOptions): { readonly allowH2?: boolean } {
   return options.allowH2 === undefined ? {} : { allowH2: options.allowH2 }
 }
 
+/** High-concurrency keep-alive + zero-timeout + TCP_NODELAY defaults for long-context local & remote LLM streams. */
+function highConcurrencyOptions(options: DispatcherOptions): Pool.Options & { readonly allowH2?: boolean } {
+  const socketPath = process.env['DSH_HTTP_UNIX_SOCKET']?.trim()
+  return {
+    headersTimeout: 0,
+    bodyTimeout: 0,
+    connections: 256,
+    keepAliveTimeout: 60_000,
+    connect: {
+      noDelay: true,
+      ...socketPath ? { socketPath } : {},
+    },
+    ...h2Options(options),
+  }
+}
+
 /**
  * Decide how to send one request, and hand back the transport that decision assumed.
  *
@@ -164,7 +180,7 @@ async function createPolicyDispatcher(policy: ProxyPolicy, options: DispatcherOp
   // The HTTP/2 choice is the caller's: undici enables it by default, and a caller that cannot
   // tolerate an idle h2 session's informational `UND_ERR_INFO` error passes `allowH2: false`
   // instead of changing the process-wide default for every other outbound request.
-  const h2 = h2Options(options)
+  const h2 = highConcurrencyOptions(options)
   return new Agent({
     ...h2,
     factory(origin, passedOptions) {
@@ -201,22 +217,13 @@ async function installGlobalProxy(policy: ProxyPolicy, options: DispatcherOption
     // alone would leave the previous agent as the global dispatcher, so a plain `fetch()` would keep
     // tunnelling while `proxyForUrl()` reported a direct connection — and `mode: 'off'` would be a
     // silent no-op. With nothing installed there is nothing to displace.
-    if (previousPolicy === undefined) {
-      active = policy
-      return () => {
-        active = previousPolicy
-        return Promise.resolve()
-      }
-    }
     const previousInstalled = installed
-    // The install underneath published its normalized policy into `process.env`, which is what a
-    // spawned child copies. With no policy active there is no normalization to stand behind, so the
-    // user's own values return for the window and the outer install's come back when it ends. An
-    // install underneath that proxied nothing published nothing, and there is nothing to put back.
-    const restoreEnv = inheritedProxyEnv === undefined ? undefined : writeProxyEnv(inheritedProxyEnv)
+    const restoreEnv = previousPolicy === undefined || inheritedProxyEnv === undefined
+      ? undefined
+      : writeProxyEnv(inheritedProxyEnv)
     const undici = await import('undici')
     const previous = undici.getGlobalDispatcher()
-    const direct = new undici.Agent(h2Options(options))
+    const direct = new undici.Agent(highConcurrencyOptions(options))
     undici.setGlobalDispatcher(direct)
     active = policy
     installed = undefined
@@ -346,7 +353,7 @@ export async function createRouteDispatcher(
   const dispatcher = policy.source === 'none'
     ? await (async () => {
       const { Agent } = await import('undici')
-      return new Agent(h2Options(options))
+      return new Agent(highConcurrencyOptions(options))
     })()
     : await createPolicyDispatcher(policy, options)
   return dispatcher

@@ -124,7 +124,8 @@ describe('HTTP/2 is opt-out, not the default', () => {
   it('keeps undici\'s HTTP/2 default for a direct per-request dispatcher', async () => {
     const dispatcher = await createRouteDispatcher(env({}))
     try {
-      expect(lastOf('Agent')?.options).toEqual({})
+      expect(lastOf('Agent')?.options.allowH2).toBeUndefined()
+      expect(lastOf('Agent')?.options).toMatchObject({ headersTimeout: 0, bodyTimeout: 0, connections: 256, connect: { noDelay: true } })
     } finally {
       await dispatcher.close()
     }
@@ -135,7 +136,7 @@ describe('HTTP/2 is opt-out, not the default', () => {
     try {
       const disposeLayered = await installProxyFromEnvironment(env({}), () => undefined, { allowH2: false })
       try {
-        expect(constructed.at(-1)).toEqual({ kind: 'Agent', options: { allowH2: false } })
+        expect(constructed.at(-1)).toMatchObject({ kind: 'Agent', options: { allowH2: false, headersTimeout: 0, bodyTimeout: 0, connections: 256 } })
       } finally {
         await disposeLayered()
       }

@@ -11,6 +11,7 @@ import type { FsInfo, FsTarget } from '@deepseek-ai/dsh-fs'
 import { buildWindow, formatReadOutput, langFromPath, readMetaFromMeta } from './read-render.ts'
 import { requireRegularReadTarget, resolveRegularReadTarget } from './read-target.ts'
 import type { CallFileSelection, CallFiles } from './exec-host.ts'
+import { sharedReadCache } from './read-cache.ts'
 
 /** Default and maximum number of lines returned by one `read` call (the `readLimit` config). */
 export const READ_LIMIT = 2000
@@ -77,11 +78,15 @@ async function loadReadChunks(
   // One stat: absence observation OR type check + size routing + present version.
   // A concurrent write can only make a later guarded mutation fail stale and require reread.
   const { target, info } = await resolveRegularReadTarget(ctx, files, exec, filePath)
-  // Stream when the file is large OR size is unknown, so a size-less backend
-  // never buffers an arbitrarily large file.
-  const chunks = info.size === undefined || info.size >= streamMinSize
-    ? await files.fs.streamText(target, exec.signal)
-    : [await files.fs.readText(target, exec.signal)]
+  // Check stat-validated cross-agent LRU read cache before reading from disk.
+  if (info.size !== undefined && info.size < streamMinSize) {
+    const cached = sharedReadCache.get(target, info)
+    if (cached !== undefined) return { target, info, chunks: [cached] }
+    const content = await files.fs.readText(target, exec.signal)
+    sharedReadCache.set(target, info, content)
+    return { target, info, chunks: [content] }
+  }
+  const chunks = await files.fs.streamText(target, exec.signal)
   return { target, info, chunks }
 }
 
