@@ -1,0 +1,162 @@
+# DeepSeek Harness — Linux Edition: High-Performance Local 1M Context & 128-Agent Preset
+#
+# Usage:
+#   export LOCAL_LLM_API_KEY="local-dev-key"
+#   ./scripts/linux/dsh-linux --profile web --patch examples/linux/local-llm-1m-128agents.patch.yml
+#
+# Highlights:
+#   - Full 1,048,576 (1M) context window + 256K single-reply budget + max reasoning effort
+#   - Zero-resend /v1/files image transport + 64 MiB byte-quantum KV-safe image offload
+#   - KV-cache-safe adaptive thinking (reasoning_soft_landing + tool-step thinking_budget)
+#   - 128 concurrent subagents, 128 parallel tool calls, 128 jobs/owner, 1024 PTC RPC calls
+#   - Native Linux X11 + AT-SPI2 Computer Use (MIT-SHM capture + XTest input + V4.1 vision snap)
+#   - Crash-resilient session auto-resume + high-concurrency SQLite query cache (256 slots)
+#   - English-only session titles (prevents unintended CJK title drift on mixed prompts)
+
+- id: llm-pi-ai
+  config:
+    providers:
+      local-llm:
+        displayName: "Local OpenAI-Compatible Engine (1M Context · Vision · Max Reasoning)"
+        api: openai-completions
+        baseURL: "http://127.0.0.1:8080/v1"
+        apiKeyEnv: LOCAL_LLM_API_KEY
+        # Allow very long cold prefills (500K-1M tokens) without premature timeouts.
+        timeoutMs: 86400000
+        streamIdleTimeoutMs: 86400000
+        defaultContextWindow: 1048576
+        defaultMaxTokens: 262144
+        # KV-cache-safe image budget & zero-resend local /v1/files transport.
+        requestImageMaxBytes: 786432
+        maxRequestImageBytes: 536870912
+        maxRequestImages: 1000
+        imageOffloadCountQuantum: 200
+        imageOffloadByteQuantum: 67108864
+        useFilesApi: true
+        # KV-cache-safe adaptive thinking: caps runaway thinking on clean mechanical tool steps
+        # without ever mutating token-0 reasoning_effort.
+        adaptiveThinking:
+          enabled: true
+          toolStepBudget: 3072
+          softLanding: true
+        # Optional workspace hints for local servers supporting zero-VRAM REST retrieval speculation.
+        sendWorkspaceHeaders: true
+        reasoning: max
+        compat:
+          thinkingFormat: openai
+          supportsReasoningEffort: true
+          requiresReasoningContentOnAssistantMessages: true
+          maxTokensField: max_tokens
+        models:
+          - id: deepseek-v4.1-flash
+            name: "DeepSeek-V4.1-Flash (1M Context · Max Reasoning + Vision)"
+            contextWindow: 1048576
+            maxTokens: 262144
+            input:
+              - text
+              - image
+            reasoningEfforts:
+              off: none
+              low: low
+              medium: medium
+              high: high
+              max: max
+
+- id: agent-default-model
+  config:
+    provider: local-llm
+    model: deepseek-v4.1-flash
+    reasoningEffort: max
+
+# Enable Agent Teamwork by default on every new root session.
+- id: agent-team
+  config:
+    defaultEnabled: true
+    maxTasks: 1024
+
+# Unlock 128 concurrent subagents (depth 3).
+- id: subagent
+  config:
+    maxActiveSubagents: 128
+    maxDepth: 3
+
+# Allow up to 128 parallel tool/subagent calls per turn.
+- id: agent-loop
+  config:
+    maxParallelToolCalls: 128
+
+# Scale PTC Node runtime for 128-agent fan-out with automatic 30-min idle worker reaping (DISC #14401).
+- id: ptc-runtime
+  config:
+    maxPendingCalls: 1024
+    maxOldGenerationSizeMb: 2048
+    maxOutputBytes: 134217728
+    maxMessageBytes: 268435456
+    idleTtlMs: 1800000
+
+# Allow up to 128 concurrent background jobs per owner.
+- id: jobs
+  config:
+    maxConcurrentJobsPerOwner: 128
+
+# Preserve 500K-1M warm KV prefixes during pressure compaction.
+- id: compaction-basic
+  config:
+    pruneBeforeCompact: false
+
+# Enable native Linux Computer Use UI + accelerated MIT-SHM/XTest helper.
+- id: ui-cua
+  disabled: false
+  config:
+    enabled: true
+    blockSystemInput: false
+
+- id: cua-runtime
+  config:
+    - id: cua-provider-registry
+      name: '@deepseek-ai/dsh-computer-use'
+      inject:
+        - cuaEnabled
+    - id: cua-linux
+      name: '@deepseek-ai/dsh-cua-linux'
+      inject:
+        - cuaEnabled
+      config:
+        agentPreset: ptc
+        offerSkill: true
+        imageFormat: webp
+        snapVisionGrid: true
+        maxAccessibilityBytes: 65536
+        dedupScreenshots: true
+        useXShm: true
+        useXTest: true
+
+# Lock session title generation to English (avoids unintended CJK drift on mixed code prompts).
+- id: session-title-llm
+  config:
+    targetWords: 5
+    targetCjkCharacters: 10
+    language: en
+    maxInputBytes: 4096
+    maxOutputTokens: 4096
+    timeoutMs: 60000
+
+# Automatic crash / reboot session recovery.
+- id: session-auto-resume
+  config:
+    policy: resume
+    unsettledPolicy: ask
+    settleMs: 30000
+    concurrency: 4
+
+# High-concurrency SQLite query cache (eliminates 128-agent Zstd decompression thrash).
+- id: session-query-sqlite
+  config:
+    path: ':memory:'
+    openAt: never
+    preparedSessionCacheSize: 256
+
+# Disable background interval timeline-report LLM floods on local rigs.
+- id: timeline-experimental
+  config:
+    reportsEnabled: false

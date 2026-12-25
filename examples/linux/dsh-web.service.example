@@ -1,0 +1,28 @@
+# Example systemd user unit for DeepSeek Harness — Linux Edition
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp examples/linux/dsh-web.service.example ~/.config/systemd/user/dsh-web.service
+#   # Edit WorkingDirectory / ExecStart to point at your checkout path
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now dsh-web.service
+
+[Unit]
+Description=DeepSeek Harness — Linux Edition (Web UI + Native Linux CUA)
+After=graphical-session.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/deepseek-harness
+Environment="DISPLAY=:0"
+Environment="XAUTHORITY=%h/.Xauthority"
+Environment="UV_THREADPOOL_SIZE=32"
+Environment="NODE_OPTIONS=--max-old-space-size=16384 --max-semi-space-size=64"
+Environment="LOCAL_LLM_API_KEY=local-dev-key"
+ExecStart=%h/deepseek-harness/scripts/linux/dsh-linux --profile web --patch %h/deepseek-harness/examples/linux/local-llm-1m-128agents.patch.yml --host 127.0.0.1 --port 3080 --no-open
+LimitNOFILE=1048576
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
