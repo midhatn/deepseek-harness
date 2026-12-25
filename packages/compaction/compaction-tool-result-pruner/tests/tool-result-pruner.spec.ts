@@ -303,4 +303,16 @@ describe('ToolResultPruner session transaction', () => {
     expect(replay.deriveMessages()).toEqual(session.deriveMessages())
     expect(replay.surface.replaceGeneration).toBe(session.surface.replaceGeneration)
   })
+
+  it('preserves unread trailing tool results when keepUnread is true (#16497)', async () => {
+    const ctx = serviceContext()
+    const session = await createUnpublishedSession(ctx, { id: brandString<SessionId>('keep-unread') })
+    appendToolStep(session, 1, 'old-call', [{ type: 'text', text: 'A'.repeat(100) }])
+    appendToolStep(session, 2, 'fresh-call', [{ type: 'text', text: 'B'.repeat(100) }])
+    const pruned = service().pruneSession(session, { keepUnread: true })
+    expect(pruned.pruned.map(entry => entry.callId)).toEqual([brandString<ToolCallId>('old-call')])
+    const toolMsgs = session.deriveMessages().filter(m => m.role === 'tool')
+    expect(toolMsgs).toHaveLength(2)
+    expect(toolMsgs[1]!.content[0]).toEqual({ type: 'text', text: 'B'.repeat(100) })
+  })
 })

@@ -268,4 +268,9 @@ describe('tool-lsp execution', () => {
       locations: [{ path: 'a.ts', line: 2 }],
     })
   })
+
+  it('declares lsp navigation queries as concurrency-safe (#10832)', async () => {
+    const { ctx } = await mount(stubProvider(() => okLocations))
+    expect(ctx.tools.get('lsp')?.isConcurrencySafe?.({ operation: 'hover', file_path: 'a.ts', line: 1, character: 1 })).toBe(true)
+  })
 })

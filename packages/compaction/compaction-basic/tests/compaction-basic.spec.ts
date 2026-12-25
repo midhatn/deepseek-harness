@@ -1028,6 +1028,18 @@ describe('pressure measurement and retention', () => {
     new ToolResultPruner(ctx, { thresholdChars: 200, headChars: 60, tailChars: 40 })
     const compact = service({ auto: false, thresholdRatio: 0.2, maxPressureFailures: 1 }, ctx)
     const session = await oversizedToolResult(ctx, 3_000, true)
+    session.append('step/start', { turn: 2, step: 0 })
+    session.append('assistant/message', {
+      stream: [],
+      turn: 2,
+      step: 0,
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'read first tool result' }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 2, step: 0 })
     const owner = agent(session, MODEL)
     compact.error = new Error('summary unavailable')
     await expect(compact.compactIfNeeded(owner, 'pressure', SIGNAL)).rejects.toThrow('summary unavailable')
@@ -1041,6 +1053,18 @@ describe('pressure measurement and retention', () => {
         isError: false,
       }),
     }, { surfaceOp: 'append' })
+    session.append('step/start', { turn: 2, step: 2 })
+    session.append('assistant/message', {
+      stream: [],
+      turn: 2,
+      step: 2,
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'read second tool result' }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 2, step: 2 })
 
     await expect(compact.compactIfNeeded(owner, 'pressure', SIGNAL)).resolves.toBeNull()
 
@@ -1832,7 +1856,38 @@ describe('optional model-free tool-result pruning', () => {
     expect(session.surface.replaceGeneration).toBe(0)
   })
 
-  it('skips LLM summarization when pruning alone clears pressure', async () => {
+  it('skips LLM summarization when pruning answered tool results clears pressure', async () => {
+    const ctx = createContext(1_000)
+    void new ToolResultPruner(ctx, pruneConfig)
+    const compact = new TestCompactionEngine(ctx, {
+      headroomTokens: 0,
+      maxTokens: 8192,
+      auto: false,
+      thresholdRatio: 0.5,
+      quoteTokens: 50,
+    })
+    const session = await oversizedToolResult(ctx)
+    session.append('step/start', { turn: 2, step: 1 })
+    session.append('assistant/message', {
+      stream: [],
+      turn: 2,
+      step: 1,
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'acknowledged tool output' }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 2, step: 1 })
+
+    expect(ctx.tokenMeter.measure(session).totalTokens).toBeGreaterThanOrEqual(500)
+    expect(await compactIfNeeded(compact, session)).toBeNull()
+    expect(ctx.tokenMeter.measure(session).totalTokens).toBeLessThan(500)
+    expect(compact.calls).toHaveLength(0)
+    expect(session.surface.replaceGeneration).toBe(1)
+  })
+
+  it('does not prune unread tool results during step-boundary pressure (#16497)', async () => {
     const ctx = createContext(1_000)
     void new ToolResultPruner(ctx, pruneConfig)
     const compact = new TestCompactionEngine(ctx, {
@@ -1846,12 +1901,18 @@ describe('optional model-free tool-result pruning', () => {
 
     expect(ctx.tokenMeter.measure(session).totalTokens).toBeGreaterThanOrEqual(500)
     expect(await compactIfNeeded(compact, session)).toBeNull()
-    expect(ctx.tokenMeter.measure(session).totalTokens).toBeLessThan(500)
-    expect(compact.calls).toHaveLength(0)
-    expect(session.surface.replaceGeneration).toBe(1)
+    expect(session.surface.replaceGeneration).toBe(0)
+    const unread = session.snapshotEvents().find(event => event.type === 'tool/result')
+    expect(unread?.data.message.content[0]).toEqual({ type: 'text', text: 'X'.repeat(3_000) })
+
+    // Emergency context-overflow recovery still prunes unread tool results to fit the window.
+    await compact.compactIfNeeded(agent(session), 'context-overflow', SIGNAL).catch(() => null)
+    expect(session.surface.replaceGeneration).toBeGreaterThanOrEqual(1)
+    const afterOverflow = session.deriveMessages().find(m => m.role === 'tool')
+    expect(afterOverflow?.content[0]).toHaveProperty('text', expect.stringContaining('tool result middle pruned'))
   })
 
-  it('summarizes the pruned surface when pruning is insufficient', async () => {
+  it('summarizes the pruned surface when pruning is insufficient while preserving unread tail results', async () => {
     const ctx = createContext(2_000)
     void new ToolResultPruner(ctx, pruneConfig)
     const compact = new TestCompactionEngine(ctx, {
@@ -1862,6 +1923,19 @@ describe('optional model-free tool-result pruning', () => {
       quoteTokens: 50,
     })
     const session = await toolConversation(ctx)
+    session.append('turn/start', { turn: 4 })
+    session.append('step/start', { turn: 4, step: 1 })
+    session.append('assistant/message', {
+      stream: [],
+      turn: 4,
+      step: 1,
+      message: createMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: 'done reading turn 3' }],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 4, step: 1 })
 
     expect(await compactIfNeeded(compact, session)).not.toBeNull()
     expect(compact.calls).toHaveLength(1)

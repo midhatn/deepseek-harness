@@ -39,3 +39,13 @@ export interface PruneResult {
   /** Total Unicode code points removed across replacements. */
   readonly charsRemoved: number
 }
+
+/** Optional scoping controls for {@link ToolResultPruner.pruneSession}. */
+export interface PruneSessionOptions {
+  /**
+   * Preserve tool results that no subsequent assistant reply has read yet
+   * (matching `keepUnread` in step-pressure compaction, discussion #16497).
+   * Defaults to `false`.
+   */
+  readonly keepUnread?: boolean
+}

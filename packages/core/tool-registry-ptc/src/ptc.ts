@@ -256,14 +256,25 @@ function retainedProgram(agent: ProgramOwner, name: string, initiallyPending: bo
   return state
 }
 
+interface ResetMessageEntry {
+  readonly names: readonly string[]
+  readonly states: readonly RetainedProgram[]
+}
+
+/** Coalesces coexisting PTC reset reminders (`run_code` + `cua_run_code`) emitted within one `agent/pre-step` (#16387). */
+const resetMessageEntries = new WeakMap<object, ResetMessageEntry>()
+
 /**
  * Recovery instructions shared by startup, host reset, and runtime invalidation.
  * @param agent - Agent whose environment is empty.
- * @param name - Model-facing program entry.
+ * @param names - Model-facing program entry name(s) that reset on this step.
  * @returns A model-visible message for the owning Agent.
  */
-function stateResetMessage(agent: Agent, name: string): ReturnType<typeof createUserMessage> {
-  const text = `This session has a fresh persistent PTC environment for \`${name}\`. Recreate variables and object handles before using them. Check files and completed external actions before repeating work.`
+function stateResetMessage(agent: Agent, names: readonly [string, ...string[]]): ReturnType<typeof createUserMessage> {
+  const envPhrase = names.length === 1
+    ? `a fresh persistent PTC environment for \`${names[0]}\``
+    : `fresh persistent PTC environments for ${names.map(entryName => `\`${entryName}\``).join(', ')}`
+  const text = `This session has ${envPhrase}. Recreate variables and object handles before using them. Check files and completed external actions before repeating work.`
     + (agent.session.header.isSeeded ? ' The parent session has its own environment.' : '')
   return createUserMessage({
     content: [{ type: 'text', text: `<system-reminder>\n${text}\n</system-reminder>` }],
@@ -369,8 +380,29 @@ export function createRunCodeTransport(
     await state?.releasing
     const pending = state?.pending ?? agent.session.firstLiveSeq > 0
     if (!pending || !entry.visible(agent) || !getRuntime().retainsState) return decision
-    const message = stateResetMessage(agent, toolName)
-    retainedProgram(agent, toolName, true).proposed = message.id
+    const retained = retainedProgram(agent, toolName, true)
+    const existingIdx = decision.messages.findIndex(msg => resetMessageEntries.has(msg))
+    if (existingIdx >= 0) {
+      const existing = decision.messages[existingIdx]
+      const prev = existing === undefined ? undefined : resetMessageEntries.get(existing)
+      if (existing !== undefined && prev !== undefined) {
+        if (prev.names.includes(toolName)) {
+          retained.proposed = existing.id
+          return decision
+        }
+        const names: [string, ...string[]] = [prev.names[0] ?? toolName, ...prev.names.slice(1), toolName]
+        const states = [...prev.states, retained]
+        const combined = stateResetMessage(agent, names)
+        resetMessageEntries.set(combined, { names, states })
+        for (const item of states) item.proposed = combined.id
+        const messages = [...decision.messages]
+        messages[existingIdx] = combined
+        return { ...decision, messages }
+      }
+    }
+    const message = stateResetMessage(agent, [toolName])
+    resetMessageEntries.set(message, { names: [toolName], states: [retained] })
+    retained.proposed = message.id
     return { ...decision, messages: [...decision.messages, message] }
   })
   const definition = defineTool({

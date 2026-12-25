@@ -3190,6 +3190,37 @@ describe('host environment reset', () => {
     expect(next.messages[0]!.content[0]).toHaveProperty('text', expect.stringContaining('fresh persistent PTC environment for `nested_code`'))
   })
 
+  it('coalesces coexisting PTC reset reminders into a single system-reminder per step (#16387)', async () => {
+    const { ctx, runtime, executor, scope, agent, step } = await retainedSetup()
+    const cuaPtc = new PtcToolRegistry(ctx, { name: 'cua_run_code', runtime })
+    const native = new NativeToolRegistry()
+    native.include(executor)
+    native.include(cuaPtc)
+    scope.ctx.tools.setRoot(native)
+    // Run both programs once so both register retained state, then trigger state loss on both.
+    const r1 = await executeCall(ctx, { agent, name: RUN_CODE_NAME, callId: brandString<ToolCallId>('run-1'),
+      signal: testToolSignal, arguments: { code: 'let a = 1', description: 'Init run_code' } })
+    expect(r1.isError).toBe(false)
+    const r2 = await executeCall(ctx, { agent, name: 'cua_run_code', callId: brandString<ToolCallId>('cua-1'),
+      signal: testToolSignal, arguments: { code: 'let b = 2', description: 'Init cua_run_code' } })
+    expect(r2.isError).toBe(false)
+    runtime.loseState(agent)
+
+    const next = await step()
+    if (next.kind !== 'enter') throw new Error('Expected a model step')
+    const ptcReminders = next.messages.filter(m => m.source?.kind === 'ptc-mode')
+    expect(ptcReminders).toHaveLength(1)
+    const text = ptcReminders[0]!.content[0]
+    expect(text).toHaveProperty('text', expect.stringContaining('`run_code`'))
+    expect(text).toHaveProperty('text', expect.stringContaining('`cua_run_code`'))
+
+    // Committing the single combined reminder clears pending state for BOTH registries.
+    agent.session.append('user/message', ptcReminders[0]!, { surfaceOp: 'append' })
+    const after = await step()
+    if (after.kind !== 'enter') throw new Error('Expected a follow-up step')
+    expect(after.messages.filter(m => m.source?.kind === 'ptc-mode')).toHaveLength(0)
+  })
+
   it('keeps reset outside the model schema, prompt, and SDK', async () => {
     const { ctx, systemPrompt, agent, scope } = await retainedSetup()
     registerEcho(ctx)

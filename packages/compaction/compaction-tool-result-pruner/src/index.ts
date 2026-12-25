@@ -17,6 +17,7 @@ import { codePointLength, DEFAULTS, PRUNE_MARKER, resolveConfig } from './config
 import type {
   PrunedEntry,
   PruneResult,
+  PruneSessionOptions,
   ResolvedConfig,
   ToolResultPruneConfig,
 } from './types.ts'
@@ -25,6 +26,7 @@ export { codePointLength, DEFAULTS, PRUNE_MARKER, resolveConfig } from './config
 export type {
   PrunedEntry,
   PruneResult,
+  PruneSessionOptions,
   ResolvedConfig,
   ToolResultPruneConfig,
 } from './types.ts'
@@ -139,9 +141,28 @@ export class ToolResultPruner extends Service {
    * @throws when the session rejects a replacement; replacements committed
    * earlier in the pass remain durable.
    */
-  pruneSession(session: Session): PruneResult {
+  pruneSession(session: Session, options?: PruneSessionOptions): PruneResult {
+    const surfaceNodes = [...session.surface.nodes]
+    let pruneEndExclusive = surfaceNodes.length
+    if (options?.keepUnread === true) {
+      let lastAssistantIdx = -1
+      for (let i = surfaceNodes.length - 1; i >= 0; i -= 1) {
+        const seq = surfaceNodes[i]
+        if (seq === undefined) continue
+        // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
+        const ev = session.eventAt(seq)
+        if (ev?.type === 'assistant/message' && session.deriveEventMessage(ev) !== null) {
+          lastAssistantIdx = i
+          break
+        }
+      }
+      // Tool results after the latest answered assistant reply have not been read by the model yet.
+      pruneEndExclusive = lastAssistantIdx + 1
+    }
     const candidates: SnapshotCandidate[] = []
-    for (const seq of [...session.surface.nodes]) {
+    for (let i = 0; i < pruneEndExclusive; i += 1) {
+      const seq = surfaceNodes[i]
+      if (seq === undefined) continue
       // oxlint-disable-next-line typescript/no-deprecated -- Existing Session history read; migration deferred.
       const event = session.eventAt(seq)
       /* v8 ignore next -- surface seqs are validated contiguous log references. */

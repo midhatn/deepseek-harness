@@ -448,7 +448,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     // Once pressure qualifies, land the model-free pass before choosing a
     // summary range, then remeasure through the singleton replay fold.
     if (prune !== undefined && policy.pruneBeforeCompact) {
-      prune.pruneSession(agent.session)
+      prune.pruneSession(agent.session, { keepUnread: true })
       measurement = meter.measure(agent.session, header)
     }
     if (measurement.totalTokens < spec.thresholdTokens) return null
