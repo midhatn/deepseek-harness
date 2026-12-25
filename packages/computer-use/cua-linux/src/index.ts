@@ -13,12 +13,12 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import Schema from '@deepseek-ai/schemastery'
-import { installCua, type NativeChannel, type NativeClientConfig } from '@deepseek-ai/dsh-cua'
-import { CuaConfigFields, type CuaConfig } from '@deepseek-ai/dsh-cua/config'
-import type { CuaCapabilities } from '@deepseek-ai/dsh-computer-use'
+import { installCua, type CuaConfig, type CuaStartupCapabilities } from '@deepseek-ai/dsh-cua'
+import { CuaConfigFields } from '@deepseek-ai/dsh-cua/config'
+import type { NativeChannel, NativeClientConfig } from '@deepseek-ai/dsh-cua/native-client'
 import { linuxGuidance } from './guidance.ts'
 
-const CAPABILITIES: Omit<CuaCapabilities, 'permissions' | 'sessionLocked'> = {
+const CAPABILITIES: CuaStartupCapabilities = {
   platform: 'linux',
   systemInput: true,
   methods: [

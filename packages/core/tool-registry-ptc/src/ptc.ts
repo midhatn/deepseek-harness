@@ -829,8 +829,9 @@ export function createRunCodeTransport(
                   })
                   state.releasing = releasing
                 }
-                ;(agent.ctx as unknown as { on(event: string, listener: (req: { sessionId: string }) => void): () => void })
-                  .on('workspace/session-archived', onArchived)
+                ;(agent.ctx as unknown as {
+                  on(event: string, listener: (req: { sessionId: string }) => void, opts?: { global?: boolean }): () => void
+                }).on('workspace/session-archived', onArchived, { global: true })
                 state.runtimes.add(provider)
               }
             }

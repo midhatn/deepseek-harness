@@ -287,6 +287,7 @@ export function resolveCompactSpec(
     summaryToolResultLimits: policy.summaryToolResultLimits,
     maxPressureFailures: policy.maxPressureFailures,
     maxOverflowRetries: policy.maxOverflowRetries,
+    pruneBeforeCompact: policy.pruneBeforeCompact,
   })
 }
 

@@ -29,6 +29,16 @@ export class PolicyProcesses {
         void this.release(process).catch((error: unknown) => { ctx.logger.warn(error) })
       }
     }, { global: true })
+    // DISC #14401: also release tracked PTC workers globally when a session is archived.
+    ;(ctx as unknown as {
+      on(event: string, listener: (req: { sessionId: SessionId }) => void, opts?: { global?: boolean }): () => void
+    }).on('workspace/session-archived', ({ sessionId }) => {
+      for (const process of [...this.processes]) {
+        if (process.sessionId !== sessionId) continue
+        process.invalidated = true
+        void this.release(process).catch((error: unknown) => { ctx.logger.warn(error) })
+      }
+    }, { global: true })
     ctx.effect(() => async () => {
       await this.settle([...this.processes])
     }, 'Node PTC policy cleanup')
