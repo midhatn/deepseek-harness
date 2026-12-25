@@ -238,6 +238,7 @@
     "@deepseek-ai/dsh-deepseek-chat-import": "workspace:*"
   },
   "optionalDependencies": {
+    "@deepseek-ai/dsh-cua-linux": "workspace:*",
     "@deepseek-ai/dsh-cua-macos": "workspace:*",
     "@deepseek-ai/dsh-cua-windows": "workspace:*"
   },

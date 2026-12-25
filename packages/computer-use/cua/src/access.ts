@@ -51,6 +51,13 @@ const systemPermissions = z.discriminatedUnion('platform', [z.object({
 }), z.object({
   platform: z.literal('windows'), sessionLocked: z.boolean().nullable(), captureAvailable: z.boolean(),
   elevated: z.boolean(), helper: permissionProcess,
+}), z.object({
+  platform: z.literal('linux'), accessibility: z.boolean(), screenRecording: z.boolean(),
+  displayServer: z.enum(['x11', 'wayland', 'unknown']),
+  captureBackend: z.enum(['xshm', 'gdk']),
+  inputBackend: z.enum(['xtest', 'xdotool']),
+  helper: macPermissionProcess, parent: macPermissionProcess,
+  launchApplication: z.object({ name: z.string().min(1), path: z.string().min(1), icon: ApplicationIcon.optional() }).optional(),
 })])
 
 declare module '@deepseek-ai/cordis' {
