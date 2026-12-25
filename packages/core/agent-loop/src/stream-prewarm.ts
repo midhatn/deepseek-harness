@@ -89,10 +89,19 @@ export class StreamReadPrewarmer {
     }
   }
 
+  /**
+   * Detach the parent AbortSignal listener and release buffered argument strings without aborting
+   * already-launched speculative reads so they finish landing in `SharedReadCache`.
+   */
+  detach(): void {
+    this.parentSignal?.removeEventListener('abort', this.onParentAbort)
+    this.calls.clear()
+  }
+
   /** Abort in-flight speculative reads (called on stream failure or cancellation only). */
   abort(): void {
     this.controller.abort()
-    this.parentSignal?.removeEventListener('abort', this.onParentAbort)
+    this.detach()
   }
 
   /** Inspect one streaming chunk and emit any newly discovered read-only paths. */

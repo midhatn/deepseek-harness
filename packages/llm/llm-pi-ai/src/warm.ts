@@ -16,10 +16,21 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
+export interface WarmToolCallPayload {
+  readonly id: string
+  readonly type: 'function'
+  readonly function: {
+    readonly name: string
+    readonly arguments: string
+  }
+}
+
 export interface WarmMessagePayload {
   readonly role: 'system' | 'user' | 'assistant' | 'tool'
   readonly content: string
   readonly tool_call_id?: string
+  readonly reasoning_content?: string
+  readonly tool_calls?: readonly WarmToolCallPayload[]
 }
 
 export interface WarmToolPayload {
@@ -45,17 +56,22 @@ const MAX_WARM_SNAPSHOTS = 64
 const NEGATIVE_CACHE_TTL_MS = 10 * 60_000
 const WARM_TIMEOUT_MS = 3_000
 
-function textFromMessage(message: RequestMessage): string {
+function hasImageBlock(message: RequestMessage): boolean {
+  return message.content.some(block => block.type === 'image')
+}
+
+function joinedText(message: RequestMessage, separator = '\n'): string {
   const parts: string[] = []
   for (const block of message.content) {
     if (block.type === 'text' && block.text.length > 0) parts.push(block.text)
   }
-  return parts.join('\n')
+  return parts.join(separator)
 }
 
 /**
- * Project a live request into a lightweight text-only warm snapshot without touching image storage
- * or retaining raw binary image buffers in memory.
+ * Project a live request into a token-prefix-faithful warm snapshot mirroring `context.ts`
+ * (`splitSystemPrompt`, `developer` -> `system`, assistant `reasoning_content` & `tool_calls`)
+ * while stopping cleanly before the first image block so warming performs zero image disk I/O.
  */
 export function buildWarmSnapshot(
   options: GenerateOptions,
@@ -63,19 +79,76 @@ export function buildWarmSnapshot(
   reasoningEffort?: string,
 ): WarmSessionSnapshot {
   const messages: WarmMessagePayload[] = []
-  if (options.system !== undefined && options.system.length > 0) {
-    messages.push({ role: 'system', content: options.system })
-  }
+
+  // Mirror context.ts splitSystemPrompt: combine options.system + leading system messages with '\n\n'.
+  const systemParts: string[] = []
+  if (options.system !== undefined && options.system.length > 0) systemParts.push(options.system)
+  let startIndex = 0
+  let stoppedAtImage = false
   for (const msg of options.messages) {
-    if (msg.role === 'developer') continue
-    const text = textFromMessage(msg)
-    if (msg.role === 'tool') {
-      messages.push({ role: 'tool', content: text, tool_call_id: String(msg.toolCallId) })
-      continue
+    if (msg.role !== 'system') break
+    if (hasImageBlock(msg)) {
+      stoppedAtImage = true
+      break
     }
-    if (text.length === 0) continue
-    messages.push({ role: msg.role, content: text })
+    const text = joinedText(msg, '\n')
+    if (text.length > 0) systemParts.push(text)
+    startIndex++
   }
+  const mergedSystem = systemParts.filter(Boolean).join('\n\n')
+  if (mergedSystem.length > 0) messages.push({ role: 'system', content: mergedSystem })
+
+  if (!stoppedAtImage) {
+    for (let i = startIndex; i < options.messages.length; i++) {
+      const msg = options.messages[i]
+      if (msg === undefined) break
+      if (hasImageBlock(msg)) break
+
+      if (msg.role === 'developer' || msg.role === 'system') {
+        const text = joinedText(msg, '\n')
+        if (text.length > 0) messages.push({ role: 'system', content: text })
+        continue
+      }
+
+      if (msg.role === 'assistant') {
+        const textParts: string[] = []
+        const reasoningParts: string[] = []
+        const toolCalls: WarmToolCallPayload[] = []
+        for (const block of msg.content) {
+          if (block.type === 'text' && block.text.length > 0) {
+            textParts.push(block.text)
+          } else if (block.type === 'reasoning' && block.text.length > 0) {
+            reasoningParts.push(block.text)
+          } else if (block.type === 'tool-call') {
+            toolCalls.push({
+              id: String(block.id),
+              type: 'function',
+              function: { name: block.name, arguments: block.arguments },
+            })
+          }
+        }
+        const content = textParts.join('')
+        const reasoning = reasoningParts.join('')
+        if (content.length === 0 && reasoning.length === 0 && toolCalls.length === 0) continue
+        messages.push({
+          role: 'assistant',
+          content,
+          ...reasoning.length === 0 ? {} : { reasoning_content: reasoning },
+          ...toolCalls.length === 0 ? {} : { tool_calls: toolCalls },
+        })
+        continue
+      }
+
+      if (msg.role === 'tool') {
+        messages.push({ role: 'tool', content: joinedText(msg, '\n'), tool_call_id: String(msg.toolCallId) })
+        continue
+      }
+
+      const text = joinedText(msg, '\n')
+      if (text.length > 0) messages.push({ role: 'user', content: text })
+    }
+  }
+
   const canonical = canonicalToolsOf(options)
   const tools = canonical === undefined || canonical.length === 0
     ? undefined
@@ -112,6 +185,7 @@ export class SessionWarmController {
       const oldest = this.snapshots.keys().next().value
       if (oldest === undefined) break
       this.snapshots.delete(oldest)
+      this.lastWarmed.delete(oldest)
     }
   }
 

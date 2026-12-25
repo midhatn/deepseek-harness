@@ -576,6 +576,8 @@ export class ReactLoopAgent implements Agent {
           )
         }
         throw error
+      } finally {
+        prewarm.detach()
       }
       try {
         if (action?.kind === 'retry') {

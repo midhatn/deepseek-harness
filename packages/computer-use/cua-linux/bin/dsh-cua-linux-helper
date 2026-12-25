@@ -1291,8 +1291,14 @@ class SpeculativeCapturer:
         self._timer: threading.Timer | None = None
         self._inflight_key: tuple[str, int] | None = None
         self._inflight_event: threading.Event | None = None
+        self._xshm_idle = threading.Event()
+        self._xshm_idle.set()
         self._cache: dict[str, dict[str, Any]] = {}
         self._closed = False
+
+    def wait_xshm_idle(self, timeout: float = 0.25) -> None:
+        """Wait for any in-flight 1-3ms XShm capture call to exit before main-thread GDK/Wnck calls."""
+        self._xshm_idle.wait(timeout)
 
     def invalidate(self, window_id: str | None = None) -> None:
         with self._lock:
@@ -1352,7 +1358,11 @@ class SpeculativeCapturer:
             self._inflight_event = ev
         try:
             cx, cy, cw, ch = capture_rect
-            pil_img = self._capture_fn(cx, cy, cw, ch)
+            self._xshm_idle.clear()
+            try:
+                pil_img = self._capture_fn(cx, cy, cw, ch)
+            finally:
+                self._xshm_idle.set()
             if pil_img is None:
                 return
             if self._get_action_seq() != action_seq:
@@ -2557,6 +2567,8 @@ class LinuxCuaServer:
                     self._action_seq += 1
                     self._last_resolved_window = None
                     self._spec.invalidate()
+                # Ensure process-global XSetErrorHandler inside _XSHM never overlaps main-thread GDK/Wnck.
+                self._spec.wait_xshm_idle(0.25)
                 try:
                     result = self.dispatch(req_id, method, params)
                     self._emit({"id": req_id, "result": result})

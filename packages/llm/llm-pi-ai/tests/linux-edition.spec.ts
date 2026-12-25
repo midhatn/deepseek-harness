@@ -11,7 +11,7 @@ import {
   type SaveImageAttachment,
   type StoredImageAttachment,
 } from '@deepseek-ai/dsh-attachment'
-import LlmRuntime, { createUserMessage } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { createAssistantMessage, createDeveloperMessage, createMessage, createToolResultMessage, createUserMessage, type ToolCallId } from '@deepseek-ai/dsh-llm'
 import * as LlmPiAi from '@deepseek-ai/dsh-llm-pi-ai'
 import { resolveProfiles } from '../src/config.ts'
 import { canonicalJson, evictFilesApiCache, filesApiEndpoint, sessionsWarmEndpoint, toPiContext } from '../src/context.ts'
@@ -273,5 +273,49 @@ describe('llm-pi-ai Linux Edition upgrades', () => {
     statusToReturn = 200
     expect(await warmer.warm('sess-1', () => profiles, resolveKey, () => clock)).toBe(false)
     expect(sent).toHaveLength(2)
+  })
+
+  it('preserves multi-turn system join, developer updates, assistant reasoning/tool_calls, and stops before images in buildWarmSnapshot', () => {
+    const imgRef: ImageAttachmentRef = {
+      attachmentId: brandString<AttachmentId>(`sha256:${'d'.repeat(64)}`),
+      mediaType: 'image/png',
+      bytes: 4,
+      width: 2,
+      height: 2,
+    }
+    const callId = brandString<ToolCallId>('call-read-1')
+    const snap = buildWarmSnapshot({
+      provider: 'local',
+      model: 'test-model',
+      system: 'Base prompt.',
+      messages: [
+        createMessage({ role: 'system', content: [{ type: 'text', text: 'Extra system.' }], source: { kind: 'system-prompt' } }),
+        { role: 'user', content: [{ type: 'text', text: 'Read app.ts' }] },
+        createDeveloperMessage({ content: [{ type: 'text', text: 'Runtime update.' }], source: { kind: 'test' } }),
+        createAssistantMessage({
+          content: [
+            { type: 'reasoning', text: 'Need to inspect app.ts' },
+            { type: 'tool-call', id: callId, name: 'read', arguments: '{"file_path":"app.ts"}' },
+          ],
+          source: { provider: 'local', model: 'test-model' },
+        }),
+        createToolResultMessage({ callId, isError: false, content: [{ type: 'text', text: 'export const x = 1' }] }),
+        { role: 'user', content: [{ type: 'text', text: 'See screenshot' }, { type: 'image', attachment: imgRef }] },
+        { role: 'user', content: [{ type: 'text', text: 'After image should not appear' }] },
+      ],
+    }, 'http://127.0.0.1:8080/v1', 'max')
+
+    expect(snap.messages).toEqual([
+      { role: 'system', content: 'Base prompt.\n\nExtra system.' },
+      { role: 'user', content: 'Read app.ts' },
+      { role: 'system', content: 'Runtime update.' },
+      {
+        role: 'assistant',
+        content: '',
+        reasoning_content: 'Need to inspect app.ts',
+        tool_calls: [{ id: 'call-read-1', type: 'function', function: { name: 'read', arguments: '{"file_path":"app.ts"}' } }],
+      },
+      { role: 'tool', content: 'export const x = 1', tool_call_id: 'call-read-1' },
+    ])
   })
 })

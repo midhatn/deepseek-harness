@@ -95,6 +95,11 @@ describe('StreamReadPrewarmer', () => {
     })
     expect(seenSignal?.aborted).toBe(false)
 
+    // Detaching releases the parent AbortSignal listener without cancelling in-flight reads.
+    prewarmer.detach()
+    parent.abort()
+    expect(seenSignal?.aborted).toBe(false)
+
     prewarmer.abort()
     expect(seenSignal?.aborted).toBe(true)
   })

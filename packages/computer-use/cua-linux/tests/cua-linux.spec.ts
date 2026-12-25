@@ -79,7 +79,9 @@ describe('@deepseek-ai/dsh-cua-linux', () => {
       'sc.schedule("w1", 1, (0, 0, 32, 24), b); time.sleep(0.05); seq[0] = 2',
       'assert sc.consume("w1", 2, b) is None',
       'gate.clear(); sc.schedule("w2", 2, (0, 0, 32, 24), b); time.sleep(0.02)',
+      'assert not sc._xshm_idle.is_set()',
       'threading.Timer(0.02, gate.set).start()',
+      'sc.wait_xshm_idle(0.5); assert sc._xshm_idle.is_set()',
       'assert sc.consume("w2", 2, b) is not None',
       'sc.close(); mod._PROTO_OUT.write("OK\\n"); mod._PROTO_OUT.flush()',
     ].join('\n')
