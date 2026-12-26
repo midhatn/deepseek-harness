@@ -29,6 +29,24 @@ export class PolicyProcesses {
         void this.release(process).catch((error: unknown) => { ctx.logger.warn(error) })
       }
     }, { global: true })
+    // DISC #14401 + alpha.2 workspace/session-stop: release tracked PTC workers on archive or deletion.
+    const releaseSessions = async (sessionIds: readonly SessionId[]): Promise<void> => {
+      if (sessionIds.length === 0) return
+      const target = new Set(sessionIds)
+      const matching = [...this.processes].filter(proc => target.has(proc.sessionId))
+      for (const proc of matching) proc.invalidated = true
+      await Promise.allSettled(matching.map(proc => this.release(proc).catch((error: unknown) => { ctx.logger.warn(error) })))
+    }
+    type StopReq = { sessionId?: SessionId; sessionIds?: readonly SessionId[] }
+    const globalBus = ctx as unknown as {
+      on(event: string, listener: (req: StopReq) => Promise<void> | void, opts?: { global?: boolean }): () => void
+    }
+    globalBus.on('workspace/session-archived', ({ sessionId }) => {
+      if (sessionId !== undefined) return releaseSessions([sessionId])
+    }, { global: true })
+    globalBus.on('workspace/session-stop', ({ sessionIds }) => {
+      if (sessionIds !== undefined) return releaseSessions(sessionIds)
+    }, { global: true })
     ctx.effect(() => async () => {
       await this.settle([...this.processes])
     }, 'Node PTC policy cleanup')

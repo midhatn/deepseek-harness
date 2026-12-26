@@ -256,6 +256,9 @@ function retainedProgram(agent: ProgramOwner, name: string, initiallyPending: bo
   return state
 }
 
+/** Tracks per-tool reset reminders emitted within one `agent/pre-step` so duplicate listeners for the same tool never emit twice. */
+const resetMessageToolNames = new WeakMap<object, string>()
+
 /**
  * Recovery instructions shared by startup, host reset, and runtime invalidation.
  * @param agent - Agent whose environment is empty.
@@ -369,8 +372,15 @@ export function createRunCodeTransport(
     await state?.releasing
     const pending = state?.pending ?? agent.session.firstLiveSeq > 0
     if (!pending || !entry.visible(agent) || !getRuntime().retainsState) return decision
+    const retained = retainedProgram(agent, toolName, true)
+    const existing = decision.messages.find(msg => resetMessageToolNames.get(msg) === toolName)
+    if (existing !== undefined) {
+      retained.proposed = existing.id
+      return decision
+    }
     const message = stateResetMessage(agent, toolName)
-    retainedProgram(agent, toolName, true).proposed = message.id
+    resetMessageToolNames.set(message, toolName)
+    retained.proposed = message.id
     return { ...decision, messages: [...decision.messages, message] }
   })
   const definition = defineTool({
@@ -821,6 +831,25 @@ export function createRunCodeTransport(
                   })
                   state.releasing = releasing
                 })
+                // DISC #14401 + alpha.2 workspace/session-stop: release retained PTC workers on archive or deletion.
+                const releaseForSession = (): Promise<void> | undefined => {
+                  if (calls.isActive(agent.session.id)) return undefined
+                  const releasing = calls.reset(agent.session.id, () => runtime.release(agent)).catch(() => undefined).finally(() => {
+                    if (state.releasing === releasing) delete state.releasing
+                  })
+                  state.releasing = releasing
+                  return releasing
+                }
+                type StopReq = { sessionId?: string; sessionIds?: readonly string[] }
+                const globalBus = agent.ctx as unknown as {
+                  on(event: string, listener: (req: StopReq) => Promise<void> | void, opts?: { global?: boolean }): () => void
+                }
+                globalBus.on('workspace/session-archived', (request) => {
+                  if (request.sessionId === agent.session.id) return releaseForSession()
+                }, { global: true })
+                globalBus.on('workspace/session-stop', (request) => {
+                  if (request.sessionIds?.includes(agent.session.id) === true) return releaseForSession()
+                }, { global: true })
                 state.runtimes.add(provider)
               }
             }

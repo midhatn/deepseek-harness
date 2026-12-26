@@ -42,6 +42,8 @@ export function createExecution(
 class NodeExecution {
   private readonly owners = new WeakMap<object, ProgramWorker>()
   private readonly workers = new Set<ProgramWorker>()
+  private readonly retainedMeta = new Map<ProgramWorker, { owner: WeakRef<object>; lastUsedAt: number; active: number }>()
+  private readonly idleSweepTimer?: NodeJS.Timeout
 
   /**
    * Own process instances and optional owner lookup for one provider.
@@ -54,10 +56,40 @@ class NodeExecution {
   constructor(
     private readonly ctx: Context, private readonly config: ResolvedConfig,
     private readonly processes: PolicyProcesses, readonly mode: ExecutionMode, private readonly stateLost: (owner: object) => void,
-  ) {}
+  ) {
+    if (this.config.idleTtlMs > 0) {
+      const intervalMs = Math.max(1_000, Math.min(60_000, Math.floor(this.config.idleTtlMs / 2)))
+      this.idleSweepTimer = setInterval(() => { void this.reapIdleWorkers() }, intervalMs)
+      this.idleSweepTimer.unref()
+    }
+  }
+
+  /** Reap retained workers whose owner was GC'd or idle longer than `idleTtlMs` (DISC #14401). */
+  async reapIdleWorkers(now = Date.now()): Promise<number> {
+    const ttl = this.config.idleTtlMs
+    if (ttl <= 0) return 0
+    const stale: { worker: ProgramWorker; owner: object | undefined }[] = []
+    for (const [worker, meta] of this.retainedMeta) {
+      if (meta.active > 0) continue
+      const owner = meta.owner.deref()
+      if (owner === undefined || now - meta.lastUsedAt >= ttl) {
+        stale.push({ worker, owner })
+      }
+    }
+    for (const { worker, owner } of stale) {
+      this.retainedMeta.delete(worker)
+      if (owner !== undefined && this.owners.get(owner) === worker) this.owners.delete(owner)
+      this.workers.delete(worker)
+      await worker.dispose().catch(() => {})
+      if (owner !== undefined) this.stateLost(owner)
+    }
+    return stale.length
+  }
 
   /** Stop every owned process, retaining failed cleanup for a later retry. */
   async dispose(): Promise<void> {
+    if (this.idleSweepTimer !== undefined) clearInterval(this.idleSweepTimer)
+    this.retainedMeta.clear()
     const results = await Promise.allSettled([...this.workers].map(async (worker) => {
       await worker.dispose()
       this.workers.delete(worker)
@@ -110,10 +142,25 @@ class NodeExecution {
           : { additionalWritableRoots: [...spec.sandboxPolicy.additionalWritableRoots] },
       }, this.processes, this.mode, owner === undefined ? undefined : () => { this.stateLost(owner) }, initialization)
       this.workers.add(worker)
-      if (owner !== undefined) this.owners.set(owner, worker)
+      if (owner !== undefined) {
+        this.owners.set(owner, worker)
+        this.retainedMeta.set(worker, { owner: new WeakRef(owner), lastUsedAt: Date.now(), active: 0 })
+      }
+    }
+    const meta = owner === undefined ? undefined : this.retainedMeta.get(worker)
+    if (meta !== undefined) {
+      meta.active += 1
+      meta.lastUsedAt = Date.now()
     }
     try { return await worker.run(spec, bindings) } finally {
-      if (worker.cleanupComplete) this.workers.delete(worker)
+      if (meta !== undefined) {
+        meta.active = Math.max(0, meta.active - 1)
+        meta.lastUsedAt = Date.now()
+      }
+      if (worker.cleanupComplete) {
+        this.workers.delete(worker)
+        this.retainedMeta.delete(worker)
+      }
     }
   }
 

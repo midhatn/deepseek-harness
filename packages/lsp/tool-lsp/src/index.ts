@@ -180,6 +180,8 @@ export function apply(ctx: Context, config: Config): void {
       },
     },
     timeoutMs: resolved.timeoutMs,
+    // All LSP navigation queries (definition, references, implementation, hover) are read-only (#10832).
+    isConcurrencySafe: () => true,
     async execute(args, exec) {
       const input = parseLspArgs(args)
       const workspaceRoot = exec.agent === undefined ? undefined : await ctx.workingDirectory.ensure(exec.agent, exec.signal)
