@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import { constants as osConstants } from 'node:os'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 afterEach(() => {
@@ -7,16 +8,19 @@ afterEach(() => {
 })
 
 describe.skipIf(process.platform !== 'linux')('Linux libc execve binding', () => {
-  it.each([undefined, 'pipe'] as const)('preserves inherited stdio with control %s and reports execve errno', async (control) => {
+  it.each([undefined, 'pipe'] as const)('preserves inherited stdio with control %s, resets SIGPIPE/SIGXFSZ, restores on failure, and reports execve errno', async (control) => {
     const nativeExecve = vi.fn(() => -1)
     const nativeFcntl = vi.fn((fd: number, command: number) => {
       if (command === 2 || command === 4) return 0
       if (command === 3) return [0x802, 0x801, 1][fd]
       return fd === 7 ? 1 : [1, 0, 5][fd]
     })
-    const func = vi.fn((declaration: string) => declaration.includes('execve')
-      ? nativeExecve
-      : nativeFcntl)
+    const nativeSignal = vi.fn((_signum: number, handler: number) => (handler === 0 ? 1 : 0))
+    const func = vi.fn((declaration: string) => {
+      if (declaration.includes('execve')) return nativeExecve
+      if (declaration.includes('signal')) return nativeSignal
+      return nativeFcntl
+    })
     const load = vi.fn(() => ({ func }))
     const errno = vi.fn(() => 2)
     vi.doMock('@deepseek-ai/dsh-lazy-require', () => ({
@@ -30,6 +34,7 @@ describe.skipIf(process.platform !== 'linux')('Linux libc execve binding', () =>
     expect(func.mock.calls).toEqual([
       ['int execve(const char *pathname, const char **argv, const char **envp)'],
       ['int fcntl(int fd, int cmd, int arg)'],
+      ['intptr_t signal(int signum, intptr_t handler)'],
     ])
 
     let failure: unknown
@@ -46,6 +51,12 @@ describe.skipIf(process.platform !== 'linux')('Linux libc execve binding', () =>
       [2, 2, 4],
       ...control === 'pipe' ? [[7, 1, 0], [7, 2, 0]] : [],
       [0, 3, 0], [0, 4, 2], [2, 3, 0],
+    ])
+    expect(nativeSignal.mock.calls).toEqual([
+      [osConstants.signals.SIGPIPE, 0],
+      [osConstants.signals.SIGXFSZ, 0],
+      [osConstants.signals.SIGPIPE, 1],
+      [osConstants.signals.SIGXFSZ, 1],
     ])
     expect(nativeExecve).toHaveBeenCalledExactlyOnceWith(
       '/missing/tool',
@@ -70,12 +81,17 @@ describe.skipIf(process.platform !== 'linux')('Linux libc execve binding', () =>
     { command: 4, calls: [[0, 1, 0], [1, 1, 0], [2, 1, 0], [0, 3, 0], [0, 4, 2]] },
   ])('stops before execve when fcntl command $command fails', async ({ command, calls }) => {
     const nativeExecve = vi.fn()
+    const nativeSignal = vi.fn(() => 1)
     const nativeFcntl = vi.fn((_fd: number, operation: number, _arg: number) => {
       if (operation === command) return -1
       if (operation === 1) return command === 2 ? 1 : 0
       return 0x802
     })
-    const func = vi.fn((declaration: string) => declaration.includes('execve') ? nativeExecve : nativeFcntl)
+    const func = vi.fn((declaration: string) => {
+      if (declaration.includes('execve')) return nativeExecve
+      if (declaration.includes('signal')) return nativeSignal
+      return nativeFcntl
+    })
     vi.doMock('@deepseek-ai/dsh-lazy-require', () => ({
       createLazyRequire: () => () => ({ errno: () => 9, load: () => ({ func }) }),
     }))
@@ -85,6 +101,7 @@ describe.skipIf(process.platform !== 'linux')('Linux libc execve binding', () =>
     }))
     expect(nativeFcntl.mock.calls).toEqual(calls)
     expect(nativeExecve).not.toHaveBeenCalled()
+    expect(nativeSignal).not.toHaveBeenCalled()
   })
 })
 
@@ -100,6 +117,23 @@ it.skipIf(process.platform !== 'linux')('passes blocking standard streams to a r
   const flags = [...result.stdout.matchAll(/^flags:\s+(\d+)$/gm)].map(match => parseInt(match[1]!, 8))
   expect(flags).toHaveLength(3)
   expect(flags.map(value => value & 0x800)).toEqual([0, 0, 0])
+})
+
+it.skipIf(process.platform !== 'linux')('clears Node SIGPIPE and SIGXFSZ SIG_IGN masks before execve (#16300)', () => {
+  const moduleUrl = new URL('../src/linux-execve.ts', import.meta.url).href
+  const script = `import { loadLinuxExecve } from ${JSON.stringify(moduleUrl)};
+    loadLinuxExecve()('/bin/cat', ['cat', '/proc/self/status'], process.env, undefined, [0, 1, 2]);`
+  const result = spawnSync(process.execPath, ['--import', import.meta.resolve('tsx/esm'), '--input-type=module', '-e', script],
+    { encoding: 'utf8', timeout: 10_000 })
+  expect(result.error).toBeUndefined()
+  expect(result.status, result.stderr).toBe(0)
+  const sigIgnMatch = /^SigIgn:\s+([0-9a-fA-F]+)$/m.exec(result.stdout)
+  expect(sigIgnMatch).not.toBeNull()
+  const mask = BigInt(`0x${sigIgnMatch![1]!}`)
+  const sigpipeBit = 1n << BigInt(osConstants.signals.SIGPIPE - 1)
+  const sigxfszBit = 1n << BigInt(osConstants.signals.SIGXFSZ - 1)
+  expect(mask & sigpipeBit).toBe(0n)
+  expect(mask & sigxfszBit).toBe(0n)
 })
 
 it.skipIf(process.platform !== 'linux')('preserves nonblocking flags shared with the parent on inherited stdout', () => {
