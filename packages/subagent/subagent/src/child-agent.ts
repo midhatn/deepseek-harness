@@ -182,9 +182,11 @@ function applyChildOverrides(childCtx: Context, composition: ChildComposition): 
     text: SUBAGENT_DELEGATION_CONTEXT,
   })
   if (composition.persona !== undefined) {
+    // Keep role-specific subagent personas at the tail of the system prompt so heterogeneous
+    // subagents share the leading system prompt and tool definitions in KV cache.
     childCtx.systemPrompt.section({
       name: PERSONA_PREFIX_SECTION,
-      order: childCtx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX'),
+      order: 999_998,
       text: composition.persona,
     })
   }

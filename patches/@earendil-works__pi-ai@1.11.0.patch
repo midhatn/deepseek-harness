@@ -14,6 +14,15 @@ index 433aa30..f79885f 100644
                              let delta = "";
                              const input = state.input;
                              if (toolCall.function?.arguments && input.kind === "json") {
+@@ -891,7 +896,7 @@ export function convertMessages(model, context, compat, options) {
+                         return {
+                             type: "image_url",
+                             image_url: {
+-                                url: `data:${item.mimeType};base64,${item.data}`,
++                                url: (item.data.startsWith("strata-file://") || item.data.startsWith("file://")) ? item.data : `data:${item.mimeType};base64,${item.data}`,
+                             },
+                         };
+                     }
 @@ -966,6 +971,9 @@ export function convertMessages(model, context, compat, options) {
                              },
                          };
@@ -32,3 +41,12 @@ index 433aa30..f79885f 100644
                      };
                  });
              }
+@@ -1040,7 +1049,7 @@ export function convertMessages(model, context, compat, options) {
+                             imageBlocks.push({
+                                 type: "image_url",
+                                 image_url: {
+-                                    url: `data:${block.mimeType};base64,${block.data}`,
++                                    url: (block.data.startsWith("strata-file://") || block.data.startsWith("file://")) ? block.data : `data:${block.mimeType};base64,${block.data}`,
+                                 },
+                             });
+                         }

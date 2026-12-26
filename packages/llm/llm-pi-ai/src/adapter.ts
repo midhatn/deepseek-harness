@@ -45,7 +45,8 @@ import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attac
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { idleWatchdog, timeoutOf } from '@deepseek-ai/dsh-timeout'
 import type { ResolvedPiAiProviderProfile } from './config.ts'
-import { requestImageTarget, toPiContext } from './context.ts'
+import { evictFilesApiCache, filesApiEndpoint, requestImageTarget, toPiContext } from './context.ts'
+import { buildWarmSnapshot, SessionWarmController } from './warm.ts'
 import { resolveImageRequestBudget } from './image-policy.ts'
 import { conversationUpdates, createModels, getSupportedThinkingLevels } from './models.ts'
 import { toStreamChunks } from './stream.ts'
@@ -267,6 +268,9 @@ function requestHeaders(
 export class PiAiAdapter extends LlmAdapter {
   private snapshot: PiAiSnapshot | undefined
 
+  /** Focus-triggered `POST /v1/sessions/warm` pre-warmer for loaded sessions. */
+  private readonly warmer = new SessionWarmController()
+
   constructor(private readonly config: PiAiAdapterOptions) {
     super()
   }
@@ -412,6 +416,11 @@ export class PiAiAdapter extends LlmAdapter {
     })
   }
 
+  /** Best-effort focus pre-warm for an already-loaded session; returns true when a warm HTTP 2xx landed. */
+  warmSession(sessionId: string): Promise<boolean> {
+    return this.warmer.warm(sessionId, this.config.profiles, this.config.resolveApiKey)
+  }
+
   stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     return this.streamWithSnapshot(options, this.current())
   }
@@ -446,6 +455,14 @@ export class PiAiAdapter extends LlmAdapter {
     )
     const apiKey = await this.config.resolveApiKey(options.provider, profile)
 
+    const sessionKey = options.sessionId === undefined ? undefined : String(options.sessionId)
+    if (sessionKey !== undefined) {
+      this.warmer.markStreamStart(sessionKey)
+      if (model.baseUrl) {
+        this.warmer.recordSnapshot(sessionKey, buildWarmSnapshot(request, model.baseUrl, reasoning))
+      }
+    }
+
     const consumer = new AbortController()
     const upstream = options.signal === undefined
       ? consumer.signal
@@ -474,6 +491,16 @@ export class PiAiAdapter extends LlmAdapter {
           maxRequestImageBytes: profile.maxRequestImageBytes,
           maxRequestImages: profile.maxRequestImages,
           imageOffloadCountQuantum: profile.imageOffloadCountQuantum,
+          ...profile.imageOffloadByteQuantum === undefined ? {} : { imageOffloadByteQuantum: profile.imageOffloadByteQuantum },
+          ...profile.useFilesApi && model.baseUrl ? {
+            filesUpload: {
+              url: filesApiEndpoint(model.baseUrl),
+              headers: {
+                ...profile.headers,
+                ...apiKey ? { Authorization: `Bearer ${apiKey}`, 'x-api-key': apiKey } : {},
+              },
+            },
+          } : {},
           requestImagePolicy: resolveImageRequestBudget(model, profile),
         }, onReplayDegrade, updates.systemPromptUpdate === 'in-history', prefixDigests)
       const manualThinking = model.reasoning && reasoning !== undefined && reasoning !== 'off'
@@ -483,15 +510,48 @@ export class PiAiAdapter extends LlmAdapter {
       })
       // The last response decides: pi-ai reports each one, and a call it
       // resends ends on the response to the request it sent last.
+      const isCleanToolContinuation = (msgs: readonly GenerateOptions['messages'][number][]): boolean => {
+        if (msgs.length < 2) return false
+        let sawTool = false
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          const msg = msgs[i]
+          if (msg === undefined) break
+          if (msg.role === 'tool') {
+            if (msg.isError) return false
+            sawTool = true
+            continue
+          }
+          break
+        }
+        return sawTool
+      }
+      const adaptive = profile.adaptiveThinking
+      const onPayload = adaptive?.enabled === true && isCleanToolContinuation(request.messages)
+        ? (payload: unknown): unknown => {
+          if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return payload
+          return {
+            ...(payload as Record<string, unknown>),
+            ...adaptive.softLanding ? { reasoning_soft_landing: true } : {},
+            thinking_budget: adaptive.toolStepBudget,
+          }
+        }
+        : undefined
+      const outHeaders = requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders)
+      if (profile.sendWorkspaceHeaders) {
+        const recent = (globalThis as { __dshRecentWorkspaceFiles?: { cwd?: string; files?: readonly string[] } }).__dshRecentWorkspaceFiles
+        if (recent?.cwd) outHeaders['X-Strata-Workspace'] = recent.cwd
+        if (recent?.files && recent.files.length > 0) outHeaders['X-Strata-Active-Files'] = recent.files.slice(0, 16).join(',')
+      }
       let lastResponse: ProviderResponse | undefined
       const events = snapshot.models.streamSimple(model, context, {
         ...profileOptions(profile, reasoning, apiKey),
+        ...onPayload === undefined ? {} : { onPayload },
         onResponse: (response) => { lastResponse = response },
         ...options.temperature === undefined ? {} : { temperature: options.temperature },
         ...options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens },
         ...options.sessionId === undefined ? {} : { sessionId: String(options.sessionId) },
         signal: watchdog.signal,
-        headers: requestHeaders(profile.headers, options, model.baseUrl, this.config.prepareHeaders),
+        headers: outHeaders,
       })
       const chunks = toStreamChunks(events, model.contextWindow, options.signal, model.id, digest, () => lastResponse)
       const iterator = chunks[Symbol.asyncIterator]()
@@ -515,6 +575,9 @@ export class PiAiAdapter extends LlmAdapter {
         }
       }
     } catch (error: unknown) {
+      if (profile.useFilesApi && model.baseUrl && String(error instanceof Error ? error.message : error).includes('uploaded file not found')) {
+        evictFilesApiCache(model.baseUrl)
+      }
       if (timeoutOf(watchdog.signal, 'LLM_STREAM_IDLE_TIMEOUT') !== undefined) {
         throw new LlmError(`pi-ai stream idle timeout after ${streamIdleTimeoutMs}ms`, 'TIMEOUT', { cause: error })
       }
@@ -523,6 +586,7 @@ export class PiAiAdapter extends LlmAdapter {
       }
       throw error
     } finally {
+      if (sessionKey !== undefined) this.warmer.markStreamEnd(sessionKey)
       consumer.abort('pi-ai stream consumer stopped')
     }
   }

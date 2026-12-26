@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { ESCALATION_SCHEMA_FIELDS } from '@deepseek-ai/dsh-sandbox'
 import { executePatch } from './patch/index.ts'
+import { sharedReadCache } from './read-cache.ts'
 import { patchOutputSchema, patchToolValue, renderPatch, patchPresentationMeta } from './apply-patch-output.ts'
 import { presentPatchCall, presentPatchResult } from './apply-patch-presentation.ts'
 import type { FsEscalationArgs, FsSandboxController } from './sandbox.ts'
@@ -48,7 +49,9 @@ export function applyApplyPatchTool(ctx: Context, sandbox: FsSandboxController, 
     async execute(args: ApplyPatchArgs, exec) {
       const policy = await sandbox.resolvePolicy('apply_patch', args, exec)
       const files = await selection.files(exec)
-      return patchToolValue(await executePatch(ctx, files, sandbox, exec, { patch: args.input, policy }))
+      const result = await executePatch(ctx, files, sandbox, exec, { patch: args.input, policy })
+      sharedReadCache.clear(files.resolveOptions.cwd)
+      return patchToolValue(result)
     },
     presentCall: args => presentPatchCall(args.input),
     presentResult: (_args, result) => presentPatchResult(result),

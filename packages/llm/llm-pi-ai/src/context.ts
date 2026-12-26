@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 /**
  * Harness request-history conversion into pi-ai's Context vocabulary.
  *
@@ -69,10 +70,109 @@ function assertSupportedHistory(messages: readonly RequestMessage[]): void {
   }
 }
 
+const MAX_B64_CACHE_ENTRIES = 512
+const MAX_FILE_ID_CACHE_ENTRIES = 2048
+const b64Cache = new Map<string, string>()
+const fileIdCache = new Map<string, string>()
+
+const b64BufferCache = new WeakMap<Uint8Array, string>()
+
+function contentCacheKey(version: RequestImageAttachment): string {
+  const digest = createHash('sha256').update(version.data).digest('base64url')
+  return `${version.mediaType}:${version.data.byteLength}:${digest}`
+}
+
+function memoBase64(version: RequestImageAttachment): string {
+  const bufHit = b64BufferCache.get(version.data)
+  if (bufHit !== undefined) return bufHit
+  const key = contentCacheKey(version)
+  const hit = b64Cache.get(key)
+  if (hit !== undefined) {
+    b64Cache.delete(key)
+    b64Cache.set(key, hit)
+    b64BufferCache.set(version.data, hit)
+    return hit
+  }
+  const b64 = Buffer.from(version.data).toString('base64')
+  b64BufferCache.set(version.data, b64)
+  b64Cache.set(key, b64)
+  while (b64Cache.size > MAX_B64_CACHE_ENTRIES) {
+    const oldest = b64Cache.keys().next().value
+    if (oldest !== undefined) b64Cache.delete(oldest)
+  }
+  return b64
+}
+
+/** Resolve the OpenAI-compatible `/v1/files` endpoint for a provider base URL. */
+export function filesApiEndpoint(baseURL: string): string {
+  const root = baseURL.replace(/\/+$/u, '')
+  return root.endsWith('/v1') ? `${root}/files` : `${root}/v1/files`
+}
+
+/** Resolve the OpenAI-compatible `/v1/sessions/warm` endpoint for a provider base URL. */
+export function sessionsWarmEndpoint(baseURL: string): string {
+  const root = baseURL.replace(/\/+$/u, '')
+  return root.endsWith('/v1') ? `${root}/sessions/warm` : `${root}/v1/sessions/warm`
+}
+
+/** Evict cached uploaded file references for a base URL (e.g., after local server restart). */
+export function evictFilesApiCache(baseURL: string): void {
+  if (!baseURL) return
+  const prefix = `${filesApiEndpoint(baseURL)}\0`
+  for (const key of [...fileIdCache.keys()]) {
+    if (key.startsWith(prefix)) fileIdCache.delete(key)
+  }
+}
+
+async function uploadFileRef(
+  filesUrl: string,
+  version: RequestImageAttachment,
+  headers: Record<string, string>,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const cacheKey = `${filesUrl}\0${contentCacheKey(version)}`
+  const hit = fileIdCache.get(cacheKey)
+  if (hit !== undefined) {
+    fileIdCache.delete(cacheKey)
+    fileIdCache.set(cacheKey, hit)
+    return hit
+  }
+  const ext = version.mediaType === 'image/jpeg' ? 'jpg' : version.mediaType === 'image/webp' ? 'webp' : 'png'
+  const form = new FormData()
+  const rawBytes = new Uint8Array(version.data.byteLength)
+  rawBytes.set(version.data)
+  form.set('file', new Blob([rawBytes], { type: version.mediaType }), `image.${ext}`)
+  const res = await fetch(filesUrl, { method: 'POST', headers, body: form, ...signal === undefined ? {} : { signal } })
+  if (!res.ok) return undefined
+  const obj: unknown = await res.json()
+  if (typeof obj !== 'object' || obj === null || !('id' in obj) || typeof obj.id !== 'string' || !obj.id.startsWith('file_')) {
+    return undefined
+  }
+  const ref = `strata-file://${obj.id}`
+  fileIdCache.set(cacheKey, ref)
+  while (fileIdCache.size > MAX_FILE_ID_CACHE_ENTRIES) {
+    const oldest = fileIdCache.keys().next().value
+    if (oldest !== undefined) fileIdCache.delete(oldest)
+  }
+  return ref
+}
+
+/** Recursively sort object keys so identical JSON Schemas serialize byte-identically for KV caching. */
+export function canonicalJson<T>(value: T): T {
+  if (value === null || typeof value !== 'object') return value
+  if (Array.isArray(value)) return (value as readonly unknown[]).map(item => canonicalJson(item)) as unknown as T
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  const out: Record<string, unknown> = {}
+  for (const key of keys) out[key] = canonicalJson(record[key])
+  return out as T
+}
+
 function userContent(
   blocks: readonly ContentBlock[],
   requestImages: ReadonlyMap<AttachmentId, RequestImageAttachment>,
   resolveImageAccess: ImageAttachmentAccessResolver,
+  fileRefs?: ReadonlyMap<AttachmentId, string>,
 ): (TextContent | ImageContent)[] {
   const content: (TextContent | ImageContent)[] = []
   for (const block of blocks) {
@@ -82,13 +182,14 @@ function userContent(
         break
       case 'image': {
         const version = requestImages.get(block.attachment.attachmentId) as RequestImageAttachment
+        const fileRef = fileRefs?.get(block.attachment.attachmentId)
         content.push({
           type: 'text',
           text: requestImageHandleText(block.attachment, version, resolveImageAccess(block.attachment)),
         })
         content.push({
           type: 'image',
-          data: Buffer.from(version.data).toString('base64'),
+          data: fileRef ?? memoBase64(version),
           mimeType: version.mediaType,
         })
         break
@@ -101,13 +202,21 @@ function userContent(
   return content
 }
 
-/** Convert a projected declaration without its harness-owned activation marker. */
+/** Convert a projected declaration with canonicalized parameter key order for KV prefix stability. */
 function piTool(tool: NonNullable<GenerateOptions['tools']>[number]): PiTool {
-  return { name: tool.name, description: tool.description, parameters: tool.parameters }
+  return { name: tool.name, description: tool.description, parameters: canonicalJson(tool.parameters) }
+}
+
+/** Build canonicalized, alphabetically sorted tool declarations matching live inference serialization. */
+export function canonicalToolsOf(options: GenerateOptions): PiTool[] | undefined {
+  return options.tools
+    ?.filter(tool => !tool.deferLoading)
+    .map(piTool)
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 }
 
 function toolsOf(options: GenerateOptions): PiTool[] | undefined {
-  return options.tools?.filter(tool => !tool.deferLoading).map(piTool)
+  return canonicalToolsOf(options)
 }
 
 /** The request split into pi-ai's initial `systemPrompt` slot and the history that converts to `messages`. */
@@ -256,6 +365,13 @@ export interface PiImageRequestContext {
   maxRequestImages?: number
   /** Oldest occurrences offloaded per count overflow; omission offloads the minimum. */
   imageOffloadCountQuantum?: number
+  /** Minimum oldest base64 bytes offloaded per byte-budget overflow; omission offloads the minimum. */
+  imageOffloadByteQuantum?: number
+  /** Optional `/v1/files` upload configuration for zero-resend local image references. */
+  filesUpload?: {
+    url: string
+    headers: Record<string, string>
+  }
   /** Resolved image limits for the route. Omission uses the adapter defaults without catalog limits. */
   requestImagePolicy?: PiImageRequestBudget
 }
@@ -345,7 +461,15 @@ async function toPiContextWithImages(
   onReplayDegrade?: (reason: string) => void,
   prefixDigests?: PrefixDigests,
 ): Promise<PiContext> {
-  const { attachments, resolveImageAccess, maxRequestImageBytes, maxRequestImages, imageOffloadCountQuantum } = images
+  const {
+    attachments,
+    resolveImageAccess,
+    maxRequestImageBytes,
+    maxRequestImages,
+    imageOffloadCountQuantum,
+    imageOffloadByteQuantum,
+    filesUpload,
+  } = images
   const requestImagePolicy = images.requestImagePolicy ?? {
     maxPixels: DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET,
     maxWidth: DEFAULT_REQUEST_IMAGE_MAX_WIDTH,
@@ -364,8 +488,23 @@ async function toPiContextWithImages(
     ...maxRequestImageBytes === undefined ? {} : { maxBytes: maxRequestImageBytes },
     ...maxRequestImages === undefined ? {} : { maxImages: maxRequestImages },
     ...imageOffloadCountQuantum === undefined ? {} : { countQuantum: imageOffloadCountQuantum },
+    ...imageOffloadByteQuantum === undefined ? {} : { byteQuantum: imageOffloadByteQuantum },
   }, 'pi-ai request images exceed the route image budget')
   if (failure !== undefined) throw LlmError.fromFailure(failure)
+
+  let fileRefs: Map<AttachmentId, string> | undefined
+  if (filesUpload !== undefined && requestImages.size > 0) {
+    const uploaded = await Promise.all([...requestImages.entries()].map(async ([id, version]) => {
+      try {
+        const ref = await uploadFileRef(filesUpload.url, version, filesUpload.headers, options.signal)
+        return ref === undefined ? null : [id, ref] as const
+      } catch {
+        return null
+      }
+    }))
+    fileRefs = new Map(uploaded.filter((entry): entry is readonly [AttachmentId, string] => entry !== null))
+  }
+
   const exactMessages = projectOffloadedImages(
     split.messages,
     ref => offloadedImageText(ref, resolveImageAccess(ref)),
@@ -376,10 +515,10 @@ async function toPiContextWithImages(
   for (const message of exactMessages) {
     if (appendSharedHistory(message, options, messages, toolNames, supportsMidConvoSystemMessages, onReplayDegrade, prefixDigests)) continue
     if (message.role === 'tool') {
-      messages.push(toolResultOf(message, toolNames, userContent(message.content, requestImages, resolveImageAccess)))
+      messages.push(toolResultOf(message, toolNames, userContent(message.content, requestImages, resolveImageAccess, fileRefs)))
       continue
     }
-    const content = userContent(message.content, requestImages, resolveImageAccess)
+    const content = userContent(message.content, requestImages, resolveImageAccess, fileRefs)
     messages.push({ role: 'user', content, timestamp: 0 })
   }
 

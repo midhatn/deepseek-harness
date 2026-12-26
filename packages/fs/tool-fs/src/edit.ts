@@ -13,6 +13,7 @@ import type {} from '@deepseek-ai/dsh-fs'
 import { computeHunkDiffs, diffsFromMeta } from './diff.ts'
 import { remediateFsError } from './error.ts'
 import { mutationResult } from './mutation-result.ts'
+import { sharedReadCache } from './read-cache.ts'
 import type { CallFileSelection } from './exec-host.ts'
 import type { FsSandboxController } from './sandbox.ts'
 
@@ -145,6 +146,7 @@ export function applyEditTool(ctx: Context, sandbox: FsSandboxController, select
         // stable model-facing diagnostic; anything else passes through.
         throw remediateFsError(sandbox.mapError(error, policy), target.displayPath)
       }
+      sharedReadCache.invalidate(target, files.resolveOptions.cwd)
       return mutationResult(ctx, files.fs, target, outcome, exec)
     },
     // Pure display: a diff card of the literal replacement (old_string → new_string), derived

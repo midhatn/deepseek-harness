@@ -19,6 +19,7 @@ import { applyReadImageTool } from './read-image.ts'
 import { READ_MAX_BYTES, READ_MAX_LINE_LENGTH } from './read-render.ts'
 import { FsSandboxController } from './sandbox.ts'
 import { CallFileSelection } from './exec-host.ts'
+import { sharedReadCache } from './read-cache.ts'
 
 /** Cordis plugin name used by loader diagnostics. */
 export const name = 'tool-fs'
@@ -94,6 +95,9 @@ export function apply(ctx: Context, config: Config): void {
       maxBytes: resolved.readMaxBytes,
       streamMinSize: resolved.readStreamMinSize,
     }, selection)
+    ctx.on('tool-fs/prewarm', ({ paths, cwd, signal }) => {
+      void sharedReadCache.prewarm(ctx.fs, paths, cwd, signal)
+    }, { global: true })
   }
   // read_image is composition-conditional: without a mounted attachment store
   // the deployment cannot durably commit image bytes, so the tool never
