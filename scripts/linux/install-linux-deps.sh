@@ -27,7 +27,8 @@ if [[ -x "$HELPER" ]]; then
 fi
 
 # Build the optional zero-overhead native C Linux subprocess launcher (~50-110 ms saved/spawn)
-if command -v node >/dev/null 2>&1 && [[ -f "packages/subprocess/subprocess-local/scripts/build-linux-exec.mjs" ]]; then
+BUILDER="$REPO_ROOT/packages/subprocess/subprocess-local/scripts/build-linux-exec.mjs"
+if command -v node >/dev/null 2>&1 && [[ -f "$BUILDER" ]]; then
   echo "[dsh-linux] Compiling native Linux subprocess launcher (dsh-subprocess-exec)..."
-  node packages/subprocess/subprocess-local/scripts/build-linux-exec.mjs || true
+  node "$BUILDER" || true
 fi

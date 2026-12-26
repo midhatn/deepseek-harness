@@ -2,7 +2,7 @@
 import type { JSONSchema } from 'zod/v4/core'
 import { afterEach, expect, it, vi } from 'vitest'
 import { nativeProtocol } from '../src/native-schema.ts'
-import { NativeOnlyOperations, Request } from '../src/protocol.ts'
+import { NativeOnlyOperations, NativeScreenshotResult, Request } from '../src/protocol.ts'
 
 const replacements = vi.hoisted(() => ({ values: new Map<number, JSONSchema.JSONSchema>(), calls: 0 }))
 vi.mock('zod', async (original) => {
@@ -73,4 +73,17 @@ it('admits useSystemInput on exactly the six input methods', () => {
 it('accepts a parameter-free object schema without a properties dictionary', () => {
   replacements.values.set(0, { properties: { method: { const: 'getCapabilities' }, params: { type: 'object' } } })
   expect(nativeProtocol().fields.get('getCapabilities')).toEqual(new Set())
+})
+
+it('admits image/jpeg native screenshots alongside png and webp', () => {
+  const parsed = NativeScreenshotResult.safeParse({
+    mimeType: 'image/jpeg',
+    data: '/9j/4AAQSkZJRg==',
+    pixelWidth: 800,
+    pixelHeight: 600,
+    windowId: 'win-1',
+    bounds: { x: 0, y: 0, width: 800, height: 600 },
+    coordinateSpace: 'window-pixels',
+  })
+  expect(parsed.success).toBe(true)
 })

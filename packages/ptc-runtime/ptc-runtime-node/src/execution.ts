@@ -76,13 +76,17 @@ class NodeExecution {
         stale.push({ worker, owner })
       }
     }
+    // Detach every stale worker synchronously before yielding so a concurrent run()
+    // on a subsequent stale owner cannot reuse a worker queued for disposal.
     for (const { worker, owner } of stale) {
       this.retainedMeta.delete(worker)
       if (owner !== undefined && this.owners.get(owner) === worker) this.owners.delete(owner)
       this.workers.delete(worker)
+    }
+    await Promise.allSettled(stale.map(async ({ worker, owner }) => {
       await worker.dispose().catch(() => {})
       if (owner !== undefined) this.stateLost(owner)
-    }
+    }))
     return stale.length
   }
 
