@@ -1,7 +1,7 @@
 /** Keyboard notation of `cua` key and modifier names for the controlled computer's operating system. */
 
 /** Operating system whose keyboard notation a row uses. */
-export type CuaKeyPlatform = 'macos' | 'windows'
+export type CuaKeyPlatform = 'macos' | 'windows' | 'linux'
 
 type Modifier = 'fn' | 'win' | 'control' | 'option' | 'shift' | 'command'
 
@@ -20,12 +20,14 @@ const PLATFORM_SPELLINGS: Readonly<Record<string, CuaKeyPlatform>> = {
 const MODIFIER_NAMES: Readonly<Record<CuaKeyPlatform, Readonly<Record<Modifier, string>>>> = {
   macos: { fn: 'Fn', control: '⌃', option: '⌥', shift: '⇧', command: '⌘', win: 'Win' },
   windows: { fn: 'Fn', win: 'Win', control: 'Ctrl', option: 'Alt', shift: 'Shift', command: 'Cmd' },
+  linux: { fn: 'Fn', win: 'Super', control: 'Ctrl', option: 'Alt', shift: 'Shift', command: 'Super' },
 }
 
 /** Each system's conventional order of held modifiers. */
 const MODIFIER_ORDER: Readonly<Record<CuaKeyPlatform, readonly Modifier[]>> = {
   macos: ['fn', 'control', 'option', 'shift', 'command', 'win'],
   windows: ['fn', 'win', 'control', 'option', 'shift', 'command'],
+  linux: ['fn', 'win', 'control', 'option', 'shift', 'command'],
 }
 
 /** Keys both keyboards label the same way, by every spelling a provider accepts. */
@@ -47,6 +49,7 @@ const PLATFORM_KEYS: Readonly<Record<CuaKeyPlatform, Readonly<Record<string, str
     return: 'Return', enter: 'Return', delete: 'Delete', backspace: 'Delete', del: 'Forward Delete', forward_delete: 'Forward Delete',
   },
   windows: { return: 'Enter', enter: 'Enter', delete: 'Delete', forwarddelete: 'Delete', backspace: 'Backspace' },
+  linux: { return: 'Enter', enter: 'Enter', delete: 'Delete', forwarddelete: 'Delete', backspace: 'Backspace' },
 }
 
 /** Numeric-keypad keys follow this word, to tell them from the main keys of the same name. */
@@ -106,7 +109,7 @@ function modifierParts(modifiers: readonly string[], platform: CuaKeyPlatform): 
 
 /** Windows joins every part with a plus sign; macOS joins symbols directly and keeps a space after a word such as Fn. */
 function join(parts: readonly string[], platform: CuaKeyPlatform): string {
-  if (platform === 'windows') return parts.join('+')
+  if (platform === 'windows' || platform === 'linux') return parts.join('+')
   return parts.map((part, index) => (index < parts.length - 1 && /^[\p{L}\p{N}]/u.test(part) ? `${part} ` : part)).join('')
 }
 
@@ -131,5 +134,5 @@ export function keyChord(modifiers: readonly string[], key: string, platform: Cu
 export function modifiedLabel(modifiers: readonly string[], label: string, platform: CuaKeyPlatform): string {
   const parts = modifierParts(modifiers, platform)
   if (parts.length === 0) return label
-  return platform === 'windows' ? join([...parts, label], platform) : `${join(parts, platform)} ${label}`
+  return platform === 'windows' || platform === 'linux' ? join([...parts, label], platform) : `${join(parts, platform)} ${label}`
 }

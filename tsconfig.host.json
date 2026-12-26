@@ -144,6 +144,7 @@
     { "path": "./packages/computer-use/cua/tsconfig.host.json" },
     { "path": "./packages/experimental/timeline/tsconfig.host.json" },
     { "path": "./packages/computer-use/cua-animations/tsconfig.host.json" },
+    { "path": "./packages/computer-use/cua-linux" },
     { "path": "./packages/computer-use/cua-macos" },
     { "path": "./packages/computer-use/cua-mcp" },
     { "path": "./packages/computer-use/cua-windows" },

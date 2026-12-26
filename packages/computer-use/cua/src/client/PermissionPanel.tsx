@@ -276,6 +276,7 @@ function WindowsGuidance({ system, error, busy, refresh, t }: Pick<PermissionPro
 function systemReady(system: CuaSystemPermissionState): boolean {
   switch (system.platform) {
     case 'darwin': return system.accessibility && system.screenRecording
+    case 'linux': return system.accessibility && system.screenRecording
     case 'windows': return system.sessionLocked === false && system.captureAvailable
     /* v8 ignore next -- Native permission responses validate the closed platform union. */
     default: return assertNever(system)
@@ -296,7 +297,7 @@ export function PermissionPanel(props: PermissionPanelProps) {
   const platformPending = observed === null && state.system.error !== null
     && state.windowsProvider.value === null && state.windowsProvider.error === null
   const loading = observed === null && (state.system.error === null || platformPending)
-  const mac = observed?.platform === 'darwin' ? observed : null
+  const mac = observed?.platform === 'darwin' || observed?.platform === 'linux' ? observed : null
   const win = observed?.platform === 'windows' ? observed : null
   const application = state.system.error !== null ? undefined : mac?.launchApplication
   // An unidentified platform outranks the native query failure because the page cannot tell which guidance applies.

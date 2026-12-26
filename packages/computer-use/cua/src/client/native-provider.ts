@@ -9,6 +9,7 @@ import type { CuaKeyPlatform } from './actions/key-notation.ts'
 const PROVIDER_PLATFORMS: ReadonlyMap<string, CuaKeyPlatform> = new Map([
   ['@deepseek-ai/dsh-cua-macos', 'macos'],
   ['@deepseek-ai/dsh-cua-windows', 'windows'],
+  ['@deepseek-ai/dsh-cua-linux', 'linux'],
 ])
 
 /**
