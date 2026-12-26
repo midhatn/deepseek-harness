@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# High-concurrency Linux launcher for DeepSeek Harness — Linux Edition.
+# Tunes libuv threadpool and V8 heap limits for 128-agent concurrency while honoring user overrides.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+export UV_THREADPOOL_SIZE="${UV_THREADPOOL_SIZE:-32}"
+export NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=16384 --max-semi-space-size=64}"
+export DISPLAY="${DISPLAY:-:0}"
+if [[ -z "${XAUTHORITY:-}" && -f "${HOME}/.Xauthority" ]]; then
+  export XAUTHORITY="${HOME}/.Xauthority"
+fi
+
+if [[ -x "$REPO_ROOT/node_modules/.bin/dsh" ]]; then
+  exec "$REPO_ROOT/node_modules/.bin/dsh" "$@"
+elif command -v pnpm >/dev/null 2>&1; then
+  exec pnpm --dir "$REPO_ROOT" dsh "$@"
+else
+  echo "[dsh-linux] Error: could not locate dsh binary or pnpm in PATH." >&2
+  exit 1
+fi
