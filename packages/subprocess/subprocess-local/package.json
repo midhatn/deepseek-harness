@@ -37,13 +37,16 @@
     "lib/runner-*.js",
     "lib/output.js",
     "scripts/ensure-spawn-helper.mjs",
+    "scripts/build-linux-exec.mjs",
+    "native/dsh-subprocess-exec.c",
     "lib/types/**/*.d.ts",
     "lib/types/**/*.d.ts.map",
     "lib/**/*.js.map",
     "src"
   ],
   "scripts": {
-    "postinstall": "node scripts/ensure-spawn-helper.mjs"
+    "postinstall": "node scripts/ensure-spawn-helper.mjs && node scripts/build-linux-exec.mjs",
+    "build:native": "node scripts/build-linux-exec.mjs"
   },
   "license": "MIT",
   "peerDependencies": {

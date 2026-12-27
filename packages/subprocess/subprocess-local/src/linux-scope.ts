@@ -21,10 +21,11 @@ import {
 } from './runner-protocol.ts'
 import type { LinuxLaunchFiles } from './runner-protocol.ts'
 import {
+  linuxRunnerInvocation,
+  resolveLinuxNativeExecInvocation,
   runnerEnvironment,
   runnerInvocationAvailable,
   runnerStdio,
-  spawnRunnerInvocation,
 } from './runner-launch.ts'
 import type { RunnerInvocation } from './runner-launch.ts'
 import { childEnv } from './spawn.ts'
@@ -109,9 +110,15 @@ function sleepWithAbort(delayMs: number, signal?: AbortSignal): Promise<void> {
  */
 export function probeLinuxBootstrap(internals: LinuxScopeInternals = {}): boolean {
   try {
-    ;(internals.loadLinuxExecve ?? loadLinuxExecve)()
+    const usesNativeDefault = internals.loadLinuxExecve === undefined
+      && internals.runnerInvocation === undefined
+      && internals.resolveRunnerInvocation === undefined
+      && resolveLinuxNativeExecInvocation() !== undefined
+    if (!usesNativeDefault) {
+      ;(internals.loadLinuxExecve ?? loadLinuxExecve)()
+    }
     const invocation = internals.runnerInvocation
-      ?? (internals.resolveRunnerInvocation ?? spawnRunnerInvocation)()
+      ?? (internals.resolveRunnerInvocation ?? linuxRunnerInvocation)()
     return (internals.runnerAvailable ?? runnerInvocationAvailable)(invocation)
   } catch {
     return false
@@ -642,7 +649,7 @@ export function prepareLinuxTerminalScope(
   literalArgv: LiteralArgvOptions,
   internals: LinuxScopeInternals = {},
 ): LinuxTerminalScopeLaunch {
-  const invocation = internals.runnerInvocation ?? spawnRunnerInvocation()
+  const invocation = internals.runnerInvocation ?? linuxRunnerInvocation()
   const files = createLinuxLaunchFiles({ cwd: spec.cwd, env: targetEnv })
   const startup = new LinuxScopeStartup(files, 'terminal')
   const unitBase = unitStem('dsh-terminal')
@@ -679,7 +686,7 @@ export function launchLinuxScope(
   literalArgv: LiteralArgvOptions,
   internals: LinuxScopeInternals = {},
 ): ManagedProcessLaunch {
-  const invocation = internals.runnerInvocation ?? spawnRunnerInvocation()
+  const invocation = internals.runnerInvocation ?? linuxRunnerInvocation()
   const stdio = runnerStdio(spec, false)
   const files = createLinuxLaunchFiles({
     cwd: spec.cwd, env: targetEnv,
