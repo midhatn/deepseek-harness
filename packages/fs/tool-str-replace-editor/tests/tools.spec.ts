@@ -711,4 +711,13 @@ describe('tool-str-replace-editor', () => {
       ToolStrReplaceEditor.apply(new Context(), { description: ' ' })
     }).toThrow('description must be non-empty')
   })
+
+  it('marks only view commands as concurrency-safe (#10832)', async () => {
+    const { ctx } = await setup()
+    const tool = ctx.tools.get('str_replace_editor')
+    expect(tool?.isConcurrencySafe?.({ command: 'view', path: '/a' })).toBe(true)
+    expect(tool?.isConcurrencySafe?.({ command: 'create', path: '/a' })).toBe(false)
+    expect(tool?.isConcurrencySafe?.({ command: 'str_replace', path: '/a' })).toBe(false)
+    expect(tool?.isConcurrencySafe?.({ command: 'insert', path: '/a' })).toBe(false)
+  })
 })

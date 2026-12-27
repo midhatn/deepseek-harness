@@ -9,6 +9,8 @@ export {
   clearedProxyEnv,
   createRouteDispatcher,
   installProxyFromEnvironment,
+  isControlRpcPath,
+  UDS_CONTROL_POOL_CONNECTIONS,
   proxyEnvironmentForChild,
   proxyRouteFor,
   type DispatcherOptions,

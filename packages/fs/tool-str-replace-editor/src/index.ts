@@ -475,6 +475,8 @@ function registerStrReplaceEditor(ctx: Context, config: ResolvedConfig): void {
       schema: { type: 'string' },
       render: (_args, value) => [{ type: 'text', text: value }],
     },
+    // Only `view` is strictly read-only; mutations (`create`, `str_replace`, `insert`) remain exclusive (#10832).
+    isConcurrencySafe: args => args.command === 'view',
     async execute(args, exec) {
       switch (args.command) {
         case 'view':

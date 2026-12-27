@@ -31,6 +31,8 @@ export interface Config {
   stopGraceMs?: number
   /** Managed process termination and output-drain grace in milliseconds. */
   graceMs?: number
+  /** Idle TTL in milliseconds before reaping an inactive retained PTC worker (`0` disables reaping). Defaults to 30 minutes. */
+  idleTtlMs?: number
   /** Removed; only the former default `'persistent-in-memory'` is accepted as a no-op. */
   executionMode?: 'persistent-in-memory'
   /** Removed; only the former default `false` is accepted as a no-op. */
@@ -52,6 +54,7 @@ export const NodeConfig: z<Config> = z.object({
   maxPendingCalls: z.number().default(128),
   stopGraceMs: z.number().default(3_000),
   graceMs: z.number().default(3_000),
+  idleTtlMs: z.number().min(0).default(1_800_000),
   launch: z.union([
     z.object({ kind: z.const('node-script').required(), executable: z.string().required(), bootstrapPath: z.string() }),
     z.object({ kind: z.const('embedded').required(), executable: z.string().required() }),
@@ -67,7 +70,9 @@ export const NodeConfig: z<Config> = z.object({
  */
 export function validateConfig(config: ResolvedConfig): void {
   for (const [key, value] of Object.entries(config)) {
-    if (typeof value === 'number' && (!Number.isFinite(value) || value <= 0)) throw new Error(`ptc-runtime-node: ${key} must be positive and finite`)
+    if (typeof value === 'number' && (!Number.isFinite(value) || (key === 'idleTtlMs' ? value < 0 : value <= 0))) {
+      throw new Error(`ptc-runtime-node: ${key} must be ${key === 'idleTtlMs' ? 'non-negative' : 'positive'} and finite`)
+    }
   }
   for (const key of ['timeoutMs', 'maxTimeoutMs', 'graceMs', 'stopGraceMs'] as const) {
     if (config[key] > MAX_TIMER_DELAY_MS) throw new Error(`ptc-runtime-node: ${key} exceeds the supported timer range`)

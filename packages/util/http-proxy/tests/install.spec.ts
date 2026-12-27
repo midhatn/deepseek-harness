@@ -171,17 +171,18 @@ describe('installProxyFromEnvironment', () => {
     await expect((await fetch(originUrl)).text()).resolves.toBe('DIRECT')
   })
 
-  it('installs no dispatcher and touches no environment when the user exported none', async () => {
+  it('installs a high-concurrency direct dispatcher without touching proxy environment when none is exported', async () => {
     const before = getGlobalDispatcher()
     process.env.HTTP_PROXY = 'http://untouched.example'
     const { dispose, reported } = await install(env({}))
     try {
-      expect(getGlobalDispatcher()).toBe(before)
+      expect(getGlobalDispatcher()).not.toBe(before)
       expect(process.env.HTTP_PROXY).toBe('http://untouched.example')
       expect(reported).toEqual([])
       expect(proxyRouteFor(new URL(proxyTarget))).toEqual({ proxied: false })
     } finally {
       await dispose()
+      expect(getGlobalDispatcher()).toBe(before)
       delete process.env.HTTP_PROXY
     }
   })

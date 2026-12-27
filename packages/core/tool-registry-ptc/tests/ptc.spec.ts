@@ -3190,6 +3190,44 @@ describe('host environment reset', () => {
     expect(next.messages[0]!.content[0]).toHaveProperty('text', expect.stringContaining('fresh persistent PTC environment for `nested_code`'))
   })
 
+  it('keeps distinct per-tool PTC reset reminders while releasing retained workers on session-archived and session-stop', async () => {
+    const { ctx, runtime, executor, scope, agent, step } = await retainedSetup()
+    const cuaPtc = new PtcToolRegistry(ctx, { name: 'cua_run_code', runtime })
+    const native = new NativeToolRegistry()
+    native.include(executor)
+    native.include(cuaPtc)
+    scope.ctx.tools.setRoot(native)
+    const r1 = await executeCall(ctx, { agent, name: RUN_CODE_NAME, callId: brandString<ToolCallId>('run-1'),
+      signal: testToolSignal, arguments: { code: 'let a = 1', description: 'Init run_code' } })
+    expect(r1.isError).toBe(false)
+    const r2 = await executeCall(ctx, { agent, name: 'cua_run_code', callId: brandString<ToolCallId>('cua-1'),
+      signal: testToolSignal, arguments: { code: 'let b = 2', description: 'Init cua_run_code' } })
+    expect(r2.isError).toBe(false)
+    runtime.loseState(agent)
+
+    const next = await step()
+    if (next.kind !== 'enter') throw new Error('Expected a model step')
+    const ptcReminders = next.messages.filter(m => m.source?.kind === 'ptc-mode')
+    expect(ptcReminders).toHaveLength(2)
+    const texts = ptcReminders.map(m => (m.content[0] as { text?: string }).text ?? '')
+    expect(texts.some(text => text.includes('fresh persistent PTC environment for `run_code`'))).toBe(true)
+    expect(texts.some(text => text.includes('fresh persistent PTC environment for `cua_run_code`'))).toBe(true)
+
+    for (const msg of ptcReminders) agent.session.append('user/message', msg, { surfaceOp: 'append' })
+    const after = await step()
+    if (after.kind !== 'enter') throw new Error('Expected a follow-up step')
+    expect(after.messages.filter(m => m.source?.kind === 'ptc-mode')).toHaveLength(0)
+
+    // Verify DISC #14401 + alpha.2 workspace/session-stop release hooks fire cleanly.
+    const releaseSpy = vi.spyOn(runtime, 'release')
+    const bus = agent.ctx as unknown as {
+      serial(event: string, payload: unknown): Promise<void>
+    }
+    await bus.serial('workspace/session-archived', { sessionId: agent.session.id })
+    await bus.serial('workspace/session-stop', { sessionIds: [agent.session.id] })
+    expect(releaseSpy).toHaveBeenCalledWith(agent)
+  })
+
   it('keeps reset outside the model schema, prompt, and SDK', async () => {
     const { ctx, systemPrompt, agent, scope } = await retainedSetup()
     registerEcho(ctx)

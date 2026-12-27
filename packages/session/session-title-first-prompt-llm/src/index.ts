@@ -32,12 +32,15 @@ export interface Config extends SessionTitleLlmConfig {
   readonly targetWords: number
   /** Target character count for Chinese, Japanese, or Korean titles. */
   readonly targetCjkCharacters: number
+  /** Optional output language lock (e.g. `'en'` for English-only titles, `'auto'` to match user messages). */
+  readonly language?: string
 }
 
 /** Loader schema for this provider's required execution controls and title-length targets. */
 export const Config: z<Config> = z.object({
   targetWords: z.number().step(1).min(1).required(),
   targetCjkCharacters: z.number().step(1).min(1).required(),
+  language: z.string().default('auto'),
   maxInputBytes: SessionTitleLlmConfigFields.maxInputBytes,
   maxOutputTokens: SessionTitleLlmConfigFields.maxOutputTokens,
   timeoutMs: SessionTitleLlmConfigFields.timeoutMs,
@@ -47,6 +50,7 @@ export const Config: z<Config> = z.object({
 interface ResolvedConfig extends ResolvedSessionTitleLlmConfig {
   readonly targetWords: number
   readonly targetCjkCharacters: number
+  readonly language: string
 }
 
 /** Validate one positive title-length target. */
@@ -63,11 +67,12 @@ function assertTarget(name: 'targetWords' | 'targetCjkCharacters', value: number
  * @returns immutable provider policy.
  */
 function resolveConfig(config: Config): ResolvedConfig {
-  const { targetWords, targetCjkCharacters, ...execution } = config
+  const { targetWords, targetCjkCharacters, language, ...execution } = config
   return {
     ...resolveSessionTitleLlmConfig(execution),
     targetWords: assertTarget('targetWords', targetWords),
     targetCjkCharacters: assertTarget('targetCjkCharacters', targetCjkCharacters),
+    language: (language ?? 'auto').trim() || 'auto',
   }
 }
 /* jscpd:ignore-end */
@@ -78,8 +83,20 @@ function systemPrompt(config: ResolvedConfig): string {
   return [
     'Create a concise title for an AI coding-assistant session from the supplied human messages.',
     'Return only the title on one line, **in plain text of natural language**, with no quotes, prefix, explanation, Markdown, XML, or terminal control codes. No code is allowed.',
-    'Use the language of the messages.',
-    `Aim for about ${config.targetWords} words in non-CJK languages or ${config.targetCjkCharacters} CJK characters.`,
+    ...config.language === 'auto'
+      ? [
+        'Use the language of the messages.',
+        `Aim for about ${config.targetWords} words in non-CJK languages or ${config.targetCjkCharacters} CJK characters.`,
+      ]
+      : config.language.toLowerCase().startsWith('en')
+        ? [
+          'Always write the title in English only (never use Chinese, CJK, or other non-Latin scripts).',
+          `Aim for about ${config.targetWords} concise English words.`,
+        ]
+        : [
+          `Always write the title in ${config.language}.`,
+          `Aim for about ${config.targetWords} words.`,
+        ],
     'If the messages give little to name, still return a short best-effort title, such as Greeting, instead of explaining.',
   ].join('\n')
 }

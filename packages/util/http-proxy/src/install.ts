@@ -71,6 +71,175 @@ function h2Options(options: DispatcherOptions): { readonly allowH2?: boolean } {
   return options.allowH2 === undefined ? {} : { allowH2: options.allowH2 }
 }
 
+/** Default compact UDS connection count for short non-streaming control RPCs (avoids 256-socket open storms). */
+export const UDS_CONTROL_POOL_CONNECTIONS = 24
+
+const CONTROL_RPC_PATH_RE = new RegExp(
+  '^/(?:v\\d+/)?(?:sessions/warm|files(?:/[^/?#]+)?|healthz?|models|messages/count_tokens|count_tokens)/?(?:[?#]|$)',
+  'i',
+)
+
+/**
+ * Determine whether a request path targets a short non-streaming control RPC
+ * (`/v1/sessions/warm`, `/v1/files`, `/health`, `/count_tokens`, `/v1/models`)
+ * that benefits from a compact UDS pool instead of the 256-connection SSE pool.
+ */
+export function isControlRpcPath(path: string): boolean {
+  return CONTROL_RPC_PATH_RE.test(path)
+}
+
+function udsControlPoolConnections(): number {
+  const raw = process.env['DSH_HTTP_UDS_CONTROL_CONNECTIONS']?.trim()
+  if (raw) {
+    const parsed = Number.parseInt(raw, 10)
+    if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 256) return parsed
+  }
+  return UDS_CONTROL_POOL_CONNECTIONS
+}
+
+/** High-concurrency keep-alive + zero-timeout + TCP_NODELAY defaults for long-context local & remote LLM streams. */
+function highConcurrencyOptions(
+  options: DispatcherOptions,
+  connections = 256,
+): Pool.Options & { readonly allowH2?: boolean } {
+  return {
+    headersTimeout: 0,
+    bodyTimeout: 0,
+    connections,
+    keepAliveTimeout: 60_000,
+    connect: {
+      noDelay: true,
+    },
+    ...h2Options(options),
+  }
+}
+
+/**
+ * Resolve the optional Unix Domain Socket path ONLY for matching loopback `http:` origins
+ * (or explicit `DSH_HTTP_UNIX_ORIGIN` `http:` origins), never external or `https:` targets.
+ */
+function unixSocketForOrigin(origin: string | URL): string | undefined {
+  const socketPath = process.env['DSH_HTTP_UNIX_SOCKET']?.trim()
+  if (!socketPath) return undefined
+  const url = origin instanceof URL ? origin : new URL(origin)
+  if (url.protocol !== 'http:') return undefined
+  const allowed = process.env['DSH_HTTP_UNIX_ORIGIN']?.trim()
+  if (allowed) {
+    const origins = allowed.split(',').map(entry => entry.trim()).filter(Boolean)
+    return origins.includes(url.origin) ? socketPath : undefined
+  }
+  const host = url.hostname.toLowerCase()
+  return host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1'
+    ? socketPath
+    : undefined
+}
+
+function directPoolOptions(
+  base: Pool.Options & { readonly allowH2?: boolean },
+  origin: string | URL,
+): Pool.Options & { readonly allowH2?: boolean } {
+  const socketPath = unixSocketForOrigin(origin)
+  if (socketPath === undefined) return base
+  return {
+    ...base,
+    connect: {
+      noDelay: true,
+      socketPath,
+    },
+  }
+}
+
+function attachUdsControlPool(
+  agent: Dispatcher,
+  createControlAgent: () => Dispatcher,
+): Dispatcher {
+  if (typeof agent.dispatch !== 'function') return agent
+  let controlAgent: Dispatcher | undefined
+  const origDispatch = agent.dispatch.bind(agent)
+  const origClose = typeof agent.close === 'function' ? agent.close.bind(agent) : undefined
+  const origDestroy = typeof agent.destroy === 'function' ? agent.destroy.bind(agent) : undefined
+
+  agent.dispatch = (opts, handler) => {
+    const origin = opts.origin
+    if (
+      origin !== undefined
+      && unixSocketForOrigin(origin) !== undefined
+      && isControlRpcPath(opts.path)
+    ) {
+      controlAgent ??= createControlAgent()
+      return controlAgent.dispatch(opts, handler)
+    }
+    return origDispatch(opts, handler)
+  }
+
+  if (origClose !== undefined) {
+    const closePrimary = origClose
+    function wrappedClose(): Promise<void>
+    function wrappedClose(callback: () => void): void
+    function wrappedClose(callback?: () => void): Promise<void> | void {
+      const secondary = controlAgent
+      controlAgent = undefined
+      if (callback !== undefined) {
+        void Promise.all([
+          closePrimary(),
+          secondary === undefined ? Promise.resolve() : secondary.close(),
+        ]).then(() => { callback() })
+        return
+      }
+      const primary = closePrimary()
+      if (secondary === undefined) return primary
+      return Promise.all([primary, secondary.close()]).then(() => undefined)
+    }
+    agent.close = wrappedClose
+  }
+
+  if (origDestroy !== undefined) {
+    const destroyPrimary = origDestroy
+    function wrappedDestroy(): Promise<void>
+    function wrappedDestroy(err: Error | null): Promise<void>
+    function wrappedDestroy(callback: () => void): void
+    function wrappedDestroy(err: Error | null, callback: () => void): void
+    function wrappedDestroy(
+      errOrCb?: Error | null | (() => void),
+      maybeCb?: () => void,
+    ): Promise<void> | void {
+      const secondary = controlAgent
+      controlAgent = undefined
+      const err = typeof errOrCb === 'function' ? null : (errOrCb ?? null)
+      const cb = typeof errOrCb === 'function' ? errOrCb : maybeCb
+      const done = Promise.all([
+        destroyPrimary(err),
+        secondary === undefined ? Promise.resolve() : secondary.destroy(err),
+      ]).then(() => undefined)
+      if (cb !== undefined) {
+        void done.then(() => { cb() })
+        return
+      }
+      return done
+    }
+    agent.destroy = wrappedDestroy
+  }
+
+  return agent
+}
+
+async function createDirectDispatcher(options: DispatcherOptions = {}): Promise<Dispatcher> {
+  const { Agent, Pool } = await import('undici')
+  const base = highConcurrencyOptions(options)
+  if (!process.env['DSH_HTTP_UNIX_SOCKET']?.trim()) return new Agent(base)
+  const makeAgent = (poolBase: Pool.Options & { readonly allowH2?: boolean }): Dispatcher => new Agent({
+    ...poolBase,
+    factory(origin, passedOptions) {
+      const passed = passedOptions as Pool.Options
+      return new Pool(origin, { ...passed, ...directPoolOptions(poolBase, origin) })
+    },
+  })
+  return attachUdsControlPool(
+    makeAgent(base),
+    () => makeAgent(highConcurrencyOptions(options, udsControlPoolConnections())),
+  )
+}
+
 /**
  * Decide how to send one request, and hand back the transport that decision assumed.
  *
@@ -164,8 +333,8 @@ async function createPolicyDispatcher(policy: ProxyPolicy, options: DispatcherOp
   // The HTTP/2 choice is the caller's: undici enables it by default, and a caller that cannot
   // tolerate an idle h2 session's informational `UND_ERR_INFO` error passes `allowH2: false`
   // instead of changing the process-wide default for every other outbound request.
-  const h2 = h2Options(options)
-  return new Agent({
+  const h2 = highConcurrencyOptions(options)
+  const agent = new Agent({
     ...h2,
     factory(origin, passedOptions) {
       // undici declares this parameter as `Object`, discarding the pool options it actually passes.
@@ -175,8 +344,19 @@ async function createPolicyDispatcher(policy: ProxyPolicy, options: DispatcherOp
       // What undici's own default factory builds for these options, which `factory` replaces
       // wholesale. It reaches for a bare `Client` only at `connections: 1`, an option this
       // dispatcher never carries: it is constructed with undici's defaults.
-      return new Pool(origin, { ...passed, ...h2 })
+      return new Pool(origin, { ...passed, ...directPoolOptions(h2, origin) })
     },
+  })
+  if (!process.env['DSH_HTTP_UNIX_SOCKET']?.trim()) return agent
+  return attachUdsControlPool(agent, () => {
+    const controlBase = highConcurrencyOptions(options, udsControlPoolConnections())
+    return new Agent({
+      ...controlBase,
+      factory(origin, passedOptions) {
+        const passed = passedOptions as Pool.Options
+        return new Pool(origin, { ...passed, ...directPoolOptions(controlBase, origin) })
+      },
+    })
   })
 }
 
@@ -201,22 +381,13 @@ async function installGlobalProxy(policy: ProxyPolicy, options: DispatcherOption
     // alone would leave the previous agent as the global dispatcher, so a plain `fetch()` would keep
     // tunnelling while `proxyForUrl()` reported a direct connection — and `mode: 'off'` would be a
     // silent no-op. With nothing installed there is nothing to displace.
-    if (previousPolicy === undefined) {
-      active = policy
-      return () => {
-        active = previousPolicy
-        return Promise.resolve()
-      }
-    }
     const previousInstalled = installed
-    // The install underneath published its normalized policy into `process.env`, which is what a
-    // spawned child copies. With no policy active there is no normalization to stand behind, so the
-    // user's own values return for the window and the outer install's come back when it ends. An
-    // install underneath that proxied nothing published nothing, and there is nothing to put back.
-    const restoreEnv = inheritedProxyEnv === undefined ? undefined : writeProxyEnv(inheritedProxyEnv)
+    const restoreEnv = previousPolicy === undefined || inheritedProxyEnv === undefined
+      ? undefined
+      : writeProxyEnv(inheritedProxyEnv)
     const undici = await import('undici')
     const previous = undici.getGlobalDispatcher()
-    const direct = new undici.Agent(h2Options(options))
+    const direct = await createDirectDispatcher(options)
     undici.setGlobalDispatcher(direct)
     active = policy
     installed = undefined
@@ -344,10 +515,7 @@ export async function createRouteDispatcher(
 ): Promise<Dispatcher> {
   const { policy } = resolveProxyPolicy(env)
   const dispatcher = policy.source === 'none'
-    ? await (async () => {
-      const { Agent } = await import('undici')
-      return new Agent(h2Options(options))
-    })()
+    ? await createDirectDispatcher(options)
     : await createPolicyDispatcher(policy, options)
   return dispatcher
 }
