@@ -187,7 +187,7 @@ export const ActionSchemaResult = z.object({
 }).strict().transform(schema => schema as ObjectJsonSchema)
 /** Original native PNG and platform window geometry before Host image preparation. */
 export const NativeScreenshotResult = z.object({
-  mimeType: z.literal('image/png'), data: imageBase64, pixelWidth: pixelDimension, pixelHeight: pixelDimension, windowId,
+  mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']), data: imageBase64, pixelWidth: pixelDimension, pixelHeight: pixelDimension, windowId,
   bounds: bounds.extend({ width: z.number().positive(), height: z.number().positive() }),
   coordinateSpace: z.enum(['window-points', 'window-pixels']),
 })

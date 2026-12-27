@@ -43,6 +43,16 @@ export type CuaSystemPermissionState = {
   captureAvailable: boolean
   elevated: boolean
   helper: Omit<CuaPermissionProcess, 'pid'>
+} | {
+  platform: 'linux'
+  accessibility: boolean
+  screenRecording: boolean
+  displayServer: 'x11' | 'wayland' | 'unknown'
+  captureBackend: 'xshm' | 'gdk'
+  inputBackend: 'xtest' | 'xdotool'
+  helper: CuaPermissionProcess
+  parent: CuaPermissionProcess
+  launchApplication?: { name: string; path: string; icon?: string | undefined } | undefined
 }
 /** Saved grants and denied applications, independent of native permission checks and icons. */
 export interface CuaApplicationState {

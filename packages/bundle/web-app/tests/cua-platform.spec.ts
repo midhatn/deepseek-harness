@@ -67,7 +67,7 @@ it('boots the Web Computer Use rows after an explicit skip and enables the next 
 it.each(['darwin', 'win32', 'linux'])('loads the exported patch directly on %s and selects its native provider', async (platform) => {
   const patch = parseEntryYaml(await readFile(new URL('../cua.patch.yml', import.meta.url), 'utf8')) as { insert: EntryOptions[] }[]
   const rows = patch[0]!.insert.find(entry => entry.id === 'cua-runtime')!.config as EntryOptions[]
-  for (const id of ['cua-macos', 'cua-windows']) {
+  for (const id of ['cua-macos', 'cua-windows', 'cua-linux']) {
     const row = rows.find(entry => entry.id === id)
     expect(row?.name).toBe(`@deepseek-ai/dsh-${id}`)
     expect(row?.config).toEqual({ agentPreset: 'ptc' })
@@ -77,6 +77,9 @@ it.each(['darwin', 'win32', 'linux'])('loads the exported patch directly on %s a
   if (!ctx.loader.internal) throw new Error('Loader module importer is unavailable')
   const imported = vi.spyOn(ctx.loader.internal, 'import').mockImplementation(async (name: string) => {
     if (platform !== 'darwin' && name === '@deepseek-ai/dsh-cua-macos') {
+      throw new Error('native provider is absent from this installation')
+    }
+    if (platform !== 'linux' && name === '@deepseek-ai/dsh-cua-linux') {
       throw new Error('native provider is absent from this installation')
     }
     if (name === '@deepseek-ai/dsh-cua/runtime-group') return { default: ComputerUseGroup }
@@ -91,15 +94,16 @@ it.each(['darwin', 'win32', 'linux'])('loads the exported patch directly on %s a
     }
     await ctx.loader.await()
     expect(imported.mock.calls.map(call => call[0])).not.toContain('@deepseek-ai/dsh-computer-use')
-    const disable = platform === 'linux' ? undefined : ctx.provide('cuaEnabled', true)
+    const disable: () => unknown = ctx.provide('cuaEnabled', true)
     await ctx.loader.await()
     const imports = imported.mock.calls.map(call => call[0])
-    expect(imports.includes('@deepseek-ai/dsh-cua')).toBe(platform !== 'linux')
-    expect(imports.includes('@deepseek-ai/dsh-computer-use')).toBe(platform !== 'linux')
+    expect(imports.includes('@deepseek-ai/dsh-cua')).toBe(true)
+    expect(imports.includes('@deepseek-ai/dsh-computer-use')).toBe(true)
     expect(imports.includes('@deepseek-ai/dsh-cua-macos')).toBe(platform === 'darwin')
     expect(imports.includes('@deepseek-ai/dsh-cua-windows')).toBe(platform === 'win32')
+    expect(imports.includes('@deepseek-ai/dsh-cua-linux')).toBe(platform === 'linux')
     if (platform === 'darwin') {
-      await Promise.resolve(disable?.())
+      await Promise.resolve(disable())
       await ctx.loader.await()
       expect([...ctx.loader.entries()].some(entry => entry.options.id === 'cua-macos')).toBe(false)
     }
