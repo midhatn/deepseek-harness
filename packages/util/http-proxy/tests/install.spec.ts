@@ -457,3 +457,19 @@ describe('clearedProxyEnv', () => {
     expect(Object.values(cleared).every(value => value === undefined)).toBe(true)
   })
 })
+
+describe('UDS split-pool lifecycle with real undici Agent', () => {
+  it('closes real undici direct and proxy UDS dispatchers without stack recursion', async () => {
+    const prevSock = process.env['DSH_HTTP_UNIX_SOCKET']
+    process.env['DSH_HTTP_UNIX_SOCKET'] = '/tmp/dsh-test-uds-close.sock'
+    try {
+      const direct = await install(new Map())
+      await expect(direct.dispose()).resolves.toBeUndefined()
+      const proxiedInstall = await install(proxyAll())
+      await expect(proxiedInstall.dispose()).resolves.toBeUndefined()
+    } finally {
+      if (prevSock === undefined) delete process.env['DSH_HTTP_UNIX_SOCKET']
+      else process.env['DSH_HTTP_UNIX_SOCKET'] = prevSock
+    }
+  })
+})

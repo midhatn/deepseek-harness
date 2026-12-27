@@ -174,27 +174,76 @@ function attachUdsControlPool(
 
   if (origClose !== undefined) {
     const closePrimary = origClose
+    const closePrimarySafe = (): Promise<void> => {
+      // Restore agent.close before delegating because undici DispatcherBase.close()
+      // without a callback delegates via `this.close(cb)`, which would otherwise recurse.
+      agent.close = closePrimary
+      return new Promise<void>((resolve, reject) => {
+        let settled = false
+        const finish = (err?: Error | null) => {
+          if (settled) return
+          settled = true
+          if (err) reject(err)
+          else resolve()
+        }
+        try {
+          const maybePromise = (closePrimary as unknown as (cb: (err?: Error | null) => void) => unknown)(finish)
+          if (maybePromise !== null && typeof maybePromise === 'object' && 'then' in maybePromise) {
+            void (maybePromise as Promise<unknown>).then(
+              () => { finish() },
+              (e: unknown) => { finish(e instanceof Error ? e : new Error(String(e))) },
+            )
+          }
+        } catch (e) {
+          finish(e instanceof Error ? e : new Error(String(e)))
+        }
+      })
+    }
     function wrappedClose(): Promise<void>
     function wrappedClose(callback: () => void): void
     function wrappedClose(callback?: () => void): Promise<void> | void {
       const secondary = controlAgent
       controlAgent = undefined
+      const done = Promise.all([
+        closePrimarySafe(),
+        secondary === undefined ? Promise.resolve() : secondary.close(),
+      ]).then(() => undefined)
       if (callback !== undefined) {
-        void Promise.all([
-          closePrimary(),
-          secondary === undefined ? Promise.resolve() : secondary.close(),
-        ]).then(() => { callback() })
+        void done.then(() => { callback() })
         return
       }
-      const primary = closePrimary()
-      if (secondary === undefined) return primary
-      return Promise.all([primary, secondary.close()]).then(() => undefined)
+      return done
     }
     agent.close = wrappedClose
   }
 
   if (origDestroy !== undefined) {
     const destroyPrimary = origDestroy
+    const destroyPrimarySafe = (err: Error | null): Promise<void> => {
+      // Restore agent.destroy before delegating because undici DispatcherBase.destroy(err)
+      // without a callback delegates via `this.destroy(err, cb)`.
+      agent.destroy = destroyPrimary
+      return new Promise<void>((resolve, reject) => {
+        let settled = false
+        const finish = (cbErr?: Error | null) => {
+          if (settled) return
+          settled = true
+          if (cbErr) reject(cbErr)
+          else resolve()
+        }
+        try {
+          const maybePromise = (destroyPrimary as unknown as (e: Error | null, cb: (cbErr?: Error | null) => void) => unknown)(err, finish)
+          if (maybePromise !== null && typeof maybePromise === 'object' && 'then' in maybePromise) {
+            void (maybePromise as Promise<unknown>).then(
+              () => { finish() },
+              (e: unknown) => { finish(e instanceof Error ? e : new Error(String(e))) },
+            )
+          }
+        } catch (e) {
+          finish(e instanceof Error ? e : new Error(String(e)))
+        }
+      })
+    }
     function wrappedDestroy(): Promise<void>
     function wrappedDestroy(err: Error | null): Promise<void>
     function wrappedDestroy(callback: () => void): void
@@ -208,7 +257,7 @@ function attachUdsControlPool(
       const err = typeof errOrCb === 'function' ? null : (errOrCb ?? null)
       const cb = typeof errOrCb === 'function' ? errOrCb : maybeCb
       const done = Promise.all([
-        destroyPrimary(err),
+        destroyPrimarySafe(err),
         secondary === undefined ? Promise.resolve() : secondary.destroy(err),
       ]).then(() => undefined)
       if (cb !== undefined) {
