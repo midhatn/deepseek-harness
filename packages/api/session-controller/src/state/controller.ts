@@ -15,6 +15,13 @@ import type { SessionPendingInput, SessionQueuedItem, SessionState, SessionState
 import { StateListener } from './listener.ts'
 import type { VersionedSessionState } from './listener.ts'
 
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    /** Non-blocking hint emitted when a client opens or focuses a Session. */
+    'session/focused'(payload: { readonly sessionId: string }): void
+  }
+}
+
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000
 
 /** Reads and waits without activating or cancelling Session execution. */
@@ -33,6 +40,7 @@ export class StateController {
    * @returns current passive state.
    */
   async state(request: SessionStateRequest, signal: AbortSignal): Promise<SessionState> {
+    this.ctx.emit('session/focused', { sessionId: request.sessionId })
     return this.readState(request.sessionId, signal)
   }
 
@@ -43,6 +51,7 @@ export class StateController {
    * @returns complete state replacements, starting with the current state.
    */
   async *observeState(request: SessionStateRequest, signal: AbortSignal): AsyncIterable<SessionState> {
+    this.ctx.emit('session/focused', { sessionId: request.sessionId })
     using listener = this.listen(request.sessionId, signal)
     for await (const { state } of listener.observeStates()) yield state
   }

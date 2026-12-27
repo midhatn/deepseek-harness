@@ -78,7 +78,7 @@ export function installReminders(ctx: Context, config: Config, storage: Timeline
   // Refresh at request admission, without queuing input that could reopen a closing response.
   ctx.systemPrompt.context({
     name: 'timeline:maintenance',
-    order: 121,
+    order: 999_991,
     required: true,
     interpolate: false,
     text: ({ agent }) => {

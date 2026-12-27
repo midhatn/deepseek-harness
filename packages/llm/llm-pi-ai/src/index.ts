@@ -47,6 +47,8 @@ export type {
 } from './config.ts'
 export type { PiAiProviderRegistration, PiAiProviders } from './registry.ts'
 export { supportedProtocols } from './provider.ts'
+export { sessionsWarmEndpoint } from './context.ts'
+export { SessionWarmController } from './warm.ts'
 
 export const name = 'llm-pi-ai'
 export const inject = ['llm']
@@ -241,6 +243,9 @@ export function apply(ctx: Context, config: Config): void {
   // composition without it (headless, ACP) simply has no surface to sign in
   // from, while everything else this plugin does still works.
   ctx.inject(['authorization'], (authorized) => { registerPiAiFlows(authorized, auth) })
+  ctx.on('session/focused', ({ sessionId }) => {
+    void adapter.warmSession(sessionId)
+  }, { global: true })
   // The full installed catalog is configurable from the moment the plugin
   // mounts — dormant or not — so configuration surfaces can offer every
   // pi-ai provider before any route exists. Hand-declared routes join it as

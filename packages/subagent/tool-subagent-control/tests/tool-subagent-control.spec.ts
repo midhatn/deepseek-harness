@@ -199,8 +199,8 @@ describe('dsh-tool-subagent-control', () => {
     const guidance = text(prompt.data)
 
     expect(started.name).toBe('agent-1')
-    expect(guidance).toContain('You are a subagent delegated by agent "lead".\nYour name is "agent-1".\n'
-      + 'The root agent of your collaboration tree is "lead".')
+    expect(guidance).toContain('You are a subagent delegated by agent "lead".\n'
+      + 'The root agent of your collaboration tree is "lead".\nYour name is "agent-1".')
     expect(guidance).not.toContain(parent.id)
     expect(guidance).not.toContain(started.childId)
   })
@@ -226,7 +226,8 @@ describe('dsh-tool-subagent-control', () => {
     }))
     expect(await communication()).toContain(instruction)
     expect(await communication()).toContain(other)
-    expect(await communication()).toContain('You are a subagent delegated by agent "lead".\nYour name is "communication-child".')
+    expect(await communication()).toContain('You are a subagent delegated by agent "lead".\n'
+      + 'The root agent of your collaboration tree is "lead".\nYour name is "communication-child".')
     off()
     child.ctx.tools.restrict({ deny: [name] })
     expect(ctx.tools.getAll(child).map(tool => tool.name)).not.toContain(name)
@@ -273,9 +274,9 @@ describe('dsh-tool-subagent-control', () => {
     for (const agent of [parent, fork]) {
       const built = await ctx.systemPrompt.assemble({ agent, scope: agent })
       expect(built.contexts.find(context => context.name === 'subagent:identity')?.text).toBe(
-        'You are the root agent. Your name is "lead".\n\n'
-        + 'To message other agents, use send_message({ agent: "<agent-name>", message: "..." }).\n'
-        + 'Use list_agents({}) to find your collaborator agents and their names.',
+        'To message other agents, use send_message({ agent: "<agent-name>", message: "..." }).\n'
+        + 'Use list_agents({}) to find your collaborator agents and their names.\n\n'
+        + 'You are the root agent.\nYour name is "lead".',
       )
     }
     expect(renderContextSnapshot(await ctx.systemPrompt.assemble({}))).not.toContain('To message other agents')
@@ -323,7 +324,7 @@ describe('dsh-tool-subagent-control', () => {
     const filtered = await ctx.systemPrompt.assemble({ agent: parent, scope: parent, toolStep: ToolStep.capture(ctx.tools, parent) })
     expect(filtered.tools.some(tool => tool.name === 'list_agents')).toBe(false)
     const context = renderContextSnapshot(filtered)
-    expect(context).toContain('You are the root agent. Your name is "lead".')
+    expect(context).toContain('You are the root agent.\nYour name is "lead".')
     expect(context).toContain('Use list_agents')
     expect(context).toContain('To message other agents')
   })

@@ -194,6 +194,38 @@ export interface PiAiProviderProfile {
    * steps rewrite the request prefix less often.
    */
   imageOffloadCountQuantum?: number
+  /**
+   * Minimum oldest base64 image bytes offloaded per byte-budget overflow (KV-cache friendly batch
+   * offload so long CUA sessions avoid invalidating the prompt prefix on every screenshot).
+   */
+  imageOffloadByteQuantum?: number
+  /**
+   * Upload request images once to `<baseURL>/files` and send `strata-file://<id>` references
+   * instead of resending multi-megabyte base64 blobs on every turn. Defaults to `false`.
+   */
+  useFilesApi?: boolean
+  /**
+   * KV-cache-safe adaptive thinking controls. Never changes token-0 `reasoning_effort` mid-session;
+   * instead passes server-side `reasoning_soft_landing` and a capped `thinking_budget` on clean
+   * mechanical tool-continuation turns while keeping Turn 1 and error turns unbounded.
+   */
+  adaptiveThinking?: {
+    enabled?: boolean
+    toolStepBudget?: number
+    softLanding?: boolean
+  }
+  /**
+   * Attach `X-Strata-Workspace` / `X-Strata-Active-Files` headers for local inference engines
+   * supporting zero-VRAM workspace retrieval speculation (`REST`). Defaults to `false`.
+   */
+  sendWorkspaceHeaders?: boolean
+  /**
+   * Fire-and-forget `POST <baseURL>/sessions/warm` on session focus so local inference servers
+   * pre-warm L2 Host-RAM KV slots before the user submits the next prompt. Defaults to `false`.
+   */
+  warmOnFocus?: boolean
+  /** Minimum milliseconds between duplicate focus-warm calls for an unchanged session. Default: 15000. */
+  warmCooldownMs?: number
   /** Fixed divisor of maxRequestImageBytes when allocating hard per-image budgets; independent of current image count. Default: 20. */
   requestImageBudgetCount?: number
   /** Total-pixel budget for each deterministic inline request version. */
@@ -212,7 +244,7 @@ export interface PiAiProviderProfile {
 
 /** Validated profile with its route stamped and every adapter-owned default resolved. */
 export interface ResolvedPiAiProviderProfile
-  extends Omit<PiAiProviderProfile, 'apiKeyEnv' | 'retryPolicy' | 'models' | 'displayName' | 'requestImageMaxBytes'> {
+  extends Omit<PiAiProviderProfile, 'apiKeyEnv' | 'retryPolicy' | 'models' | 'displayName' | 'requestImageMaxBytes' | 'adaptiveThinking'> {
   /** Harness route key and the `Models` collection key (the configuration dict key). */
   provider: string
   /** Resolved display name for selectors and configuration surfaces. */
@@ -227,6 +259,22 @@ export interface ResolvedPiAiProviderProfile
   maxRequestImages: number
   /** Positive count-overflow offload step, at most {@link maxRequestImages}, after defaulting. */
   imageOffloadCountQuantum: number
+  /** Optional byte-overflow offload step, at most {@link maxRequestImageBytes}. */
+  imageOffloadByteQuantum?: number
+  /** Whether to upload images once via `/v1/files` and send `strata-file://` URIs. */
+  useFilesApi: boolean
+  /** Resolved KV-cache-safe adaptive thinking configuration, when enabled. */
+  adaptiveThinking?: {
+    enabled: boolean
+    toolStepBudget: number
+    softLanding: boolean
+  }
+  /** Whether to attach `X-Strata-Workspace` / `X-Strata-Active-Files` headers. */
+  sendWorkspaceHeaders: boolean
+  /** Whether to pre-warm local server L2 KV slots via `POST /v1/sessions/warm` on session focus. */
+  warmOnFocus: boolean
+  /** Cooldown interval in milliseconds between duplicate focus-warm triggers. */
+  warmCooldownMs: number
   /** Positive fixed divisor of the aggregate image-byte budget after defaulting. */
   requestImageBudgetCount: number
   /** Positive total-pixel request-version budget after defaulting. */
@@ -391,6 +439,16 @@ const profile = z.object({
   maxRequestImageBytes: z.number().step(1).min(1).default(DEFAULT_MAX_REQUEST_IMAGE_BYTES),
   maxRequestImages: z.number().step(1).min(1).default(DEFAULT_MAX_REQUEST_IMAGES),
   imageOffloadCountQuantum: z.number().step(1).min(1),
+  imageOffloadByteQuantum: z.number().step(1).min(1),
+  useFilesApi: z.boolean().default(false),
+  adaptiveThinking: z.object({
+    enabled: z.boolean().default(false),
+    toolStepBudget: z.number().step(1).min(256).default(3072),
+    softLanding: z.boolean().default(true),
+  }),
+  sendWorkspaceHeaders: z.boolean().default(false),
+  warmOnFocus: z.boolean().default(false),
+  warmCooldownMs: z.number().step(1).min(1).default(15_000),
   requestImageBudgetCount: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER).default(DEFAULT_REQUEST_IMAGE_BUDGET_COUNT),
   requestImagePixelBudget: z.number().step(1).min(1).default(DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET),
   requestImageMaxDimension: z.number().step(1).min(1).max(Number.MAX_SAFE_INTEGER),
@@ -535,6 +593,27 @@ export function resolveProfiles(
     if (!Number.isSafeInteger(imageOffloadCountQuantum) || imageOffloadCountQuantum <= 0 || imageOffloadCountQuantum > maxRequestImages) {
       throw new Error(`llm-pi-ai: provider "${provider}" imageOffloadCountQuantum must be a positive safe integer no greater than maxRequestImages`)
     }
+    const imageOffloadByteQuantum = source.imageOffloadByteQuantum
+    if (
+      imageOffloadByteQuantum !== undefined
+      && (!Number.isSafeInteger(imageOffloadByteQuantum) || imageOffloadByteQuantum <= 0 || imageOffloadByteQuantum > maxRequestImageBytes)
+    ) {
+      throw new Error(`llm-pi-ai: provider "${provider}" imageOffloadByteQuantum must be a positive safe integer no greater than maxRequestImageBytes`)
+    }
+    const useFilesApi = source.useFilesApi === true
+    const adaptiveThinking = source.adaptiveThinking?.enabled === true
+      ? {
+        enabled: true,
+        toolStepBudget: source.adaptiveThinking.toolStepBudget ?? 3072,
+        softLanding: source.adaptiveThinking.softLanding ?? true,
+      }
+      : undefined
+    const sendWorkspaceHeaders = source.sendWorkspaceHeaders === true
+    const warmOnFocus = source.warmOnFocus === true
+    const warmCooldownMs = source.warmCooldownMs ?? 15_000
+    if (!Number.isSafeInteger(warmCooldownMs) || warmCooldownMs <= 0) {
+      throw new Error(`llm-pi-ai: provider "${provider}" warmCooldownMs must be a positive safe integer`)
+    }
     const requestImagePixelBudget = source.requestImagePixelBudget ?? DEFAULT_REQUEST_IMAGE_PIXEL_BUDGET
     if (!Number.isSafeInteger(requestImagePixelBudget) || requestImagePixelBudget <= 0) {
       throw new Error(`llm-pi-ai: provider "${provider}" requestImagePixelBudget must be a positive safe integer`)
@@ -586,7 +665,10 @@ export function resolveProfiles(
       if (validation === 'strict' || !(error instanceof PiAiCatalogError)) throw error
       catalogError ??= error.message
     }
-    const { apiKeyEnv, retryPolicy, models: _models, displayName: _displayName, requestImageMaxBytes, ...rest } = source
+    const {
+      apiKeyEnv, retryPolicy, models: _models, displayName: _displayName,
+      requestImageMaxBytes, adaptiveThinking: _adaptiveThinking, ...rest
+    } = source
     resolved.set(provider, {
       ...rest,
       ...requestImageMaxBytes === undefined ? {} : { maxImageBytes: requestImageMaxBytes },
@@ -597,6 +679,12 @@ export function resolveProfiles(
       maxRequestImageBytes,
       maxRequestImages,
       imageOffloadCountQuantum,
+      ...imageOffloadByteQuantum === undefined ? {} : { imageOffloadByteQuantum },
+      useFilesApi,
+      ...adaptiveThinking === undefined ? {} : { adaptiveThinking },
+      sendWorkspaceHeaders,
+      warmOnFocus,
+      warmCooldownMs,
       requestImagePixelBudget,
       requestImageBudgetCount,
       retryPolicy: resolveRetryPolicy(retryPolicy, `llm-pi-ai: provider "${provider}" retryPolicy`),

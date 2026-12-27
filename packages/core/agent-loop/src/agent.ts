@@ -40,6 +40,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { ReactLoopInbox, type InboxProjectionState } from './inbox.ts'
 import { RuntimeContextProjection } from './runtime-context.ts'
 import { AssistantStreamAttempt } from './assistant-stream.ts'
+import { StreamReadPrewarmer } from './stream-prewarm.ts'
 
 /** Projected facts consumed by this driver; registration stays with the factory. */
 interface LoopProjections {
@@ -448,7 +449,20 @@ export class ReactLoopAgent implements Agent {
         this.session.append('system/message', { turn, step, message }, intent)
       }
       if (firstAttempt) {
-        for (const message of decision.messages) {
+        // Stabilize Turn-1 Step-1 prefix order so shared static instructions and skill catalogs
+        // precede user prompts and volatile time-context stays last, preserving user/runtime-context order.
+        const orderedMessages = turn === 1 && step === 1
+          ? [...decision.messages].sort((a, b) => {
+            const rank = (kind: string | undefined): number => {
+              if (kind === 'agent-instructions') return 0
+              if (kind === 'skill-catalog') return 1
+              if (kind === 'time-context') return 3
+              return 2
+            }
+            return rank(a.source.kind) - rank(b.source.kind)
+          })
+          : decision.messages
+        for (const message of orderedMessages) {
           if (message.source.kind === 'runtime-context') {
             if (context !== undefined && !contextAdmitted) {
               this.session.append('user/message', context, { surfaceOp: 'append' })
@@ -472,6 +486,14 @@ export class ReactLoopAgent implements Agent {
         step,
         (frame) => { this.dispatch.emit('agent/assistant-stream', { frame }) },
       )
+      const prewarm = new StreamReadPrewarmer((paths, prewarmSignal) => {
+        const cwd = this.session.header.cwd
+        this.loopCtx.emit('tool-fs/prewarm', {
+          paths,
+          ...cwd === undefined ? {} : { cwd },
+          signal: prewarmSignal,
+        })
+      }, signal)
       let started = false
       let action: RequestFinishAction
       try {
@@ -483,11 +505,13 @@ export class ReactLoopAgent implements Agent {
         for await (const chunk of stream) {
           signal.throwIfAborted()
           live.push(chunk)
+          prewarm.push(chunk)
         }
         const endTime = Math.max(startTime, Date.now())
         signal.throwIfAborted()
         const finish = live.finish
         if (finish.kind === 'error' || finish.kind === 'aborted') {
+          prewarm.abort()
           live.settle(
             'assistant/attempt',
             () => this.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
@@ -510,6 +534,7 @@ export class ReactLoopAgent implements Agent {
         )
         signal.throwIfAborted()
       } catch (error: unknown) {
+        prewarm.abort()
         if (!started || live.ended) throw error
         try {
           if (signal.aborted) {
@@ -550,6 +575,8 @@ export class ReactLoopAgent implements Agent {
           )
         }
         throw error
+      } finally {
+        prewarm.detach()
       }
       try {
         if (action?.kind === 'retry') {

@@ -36,9 +36,11 @@ export class HistoryController {
    * @returns a page at the supplied cut, or the observed log end when omitted.
    */
   async events(request: SessionPageRequest, signal: AbortSignal): Promise<SessionEventsPage> {
+    const sessionId = addressId(request.address)
+    this.ctx.emit('session/focused', { sessionId })
     const spec = resolveHistoryRequest(request)
     try {
-      return await this.usingObservation({ sessionId: addressId(request.address), projection: request.address.kind === 'subagent' }, signal, (observation) => {
+      return await this.usingObservation({ sessionId, projection: request.address.kind === 'subagent' }, signal, (observation) => {
         validateObservationAddress(request.address, observation)
         return history(observation, spec)
       })
@@ -55,7 +57,9 @@ export class HistoryController {
    * @returns subscription readiness followed by event frames; readiness does not establish existence.
    */
   async *observeEvent(request: SessionObserveEventRequest, signal: AbortSignal): AsyncIterable<SessionEventFrame> {
-    using listener = new EventListener(this.ctx, addressId(request.address), signal)
+    const sessionId = addressId(request.address)
+    this.ctx.emit('session/focused', { sessionId })
+    using listener = new EventListener(this.ctx, sessionId, signal)
     yield { type: 'ready' }
     yield* listener.events()
   }

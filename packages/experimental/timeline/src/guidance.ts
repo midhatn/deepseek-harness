@@ -48,7 +48,8 @@ export function installGuidance(ctx: Context, config: Config, storage: TimelineS
   })
   ctx.systemPrompt.context({
     name: 'timeline:state',
-    order: 120,
+    // Tail placement keeps volatile timeline progress from invalidating leading KV cache prefixes.
+    order: 999_990,
     required: true,
     interpolate: false,
     text: ({ agent, signal }) => {
